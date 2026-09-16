@@ -17,3 +17,4 @@ install-local.sh
 
 # AI 代理约定文件（本地专用，勿提交）
 AGENTS.md
+.agents/

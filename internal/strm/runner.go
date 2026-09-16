@@ -48,6 +48,20 @@ var skipNames = map[string]bool{
 	".ds_store": true,
 }
 
+// skipFile 判断是否跳过系统文件/目录（包含系统缩略图目录及 macOS AppleDouble 衍生文件）。
+func skipFile(name string) bool {
+	return skipNames[strings.ToLower(name)] || strings.HasPrefix(name, "._")
+}
+
+// checkURLPrefix 检查 path_replace 模式的 url_prefix 是否与下载基址匹配。
+func checkURLPrefix(baseURL, urlPrefix string) error {
+	dlBase := baseURL + "/d"
+	if !strings.HasPrefix(urlPrefix, dlBase) && !strings.HasPrefix(dlBase, urlPrefix) {
+		return fmt.Errorf("url_prefix %q 与下载基址 %q 不匹配，请检查配置", urlPrefix, dlBase)
+	}
+	return nil
+}
+
 // Run 执行一次全量任务，返回统计与本次扫描到的完整快照条目（"路径:大小"，已排序）。
 // baseline 非空时启用 only_new 基线过滤：基线内且本地文件不存在的远端文件直接跳过；
 // 基线内但本地已有产物的文件照常处理（计入 generated，保护 sync_delete 不误删）。
@@ -99,14 +113,14 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 	// path_replace 的 url_prefix 若与下载基址（{base_url}/d）没有任何前缀关系，
 	// 则每个文件都必然失败，扫描前直接报错，避免配置错误被放大成逐文件失败。
 	if task.Mode == config.ModePathReplace {
-		dlBase := r.client.BaseURL() + "/d"
-		if !strings.HasPrefix(task.URLPrefix, dlBase) && !strings.HasPrefix(dlBase, task.URLPrefix) {
-			return nil, nil, fmt.Errorf("url_prefix %q 与下载基址 %q 不匹配，请检查配置", task.URLPrefix, dlBase)
+		if err := checkURLPrefix(r.client.BaseURL(), task.URLPrefix); err != nil {
+			return nil, nil, err
 		}
 	}
 
 	// 显式栈 DFS 遍历目录，避免深递归。
 	stack := []string{task.SourceDir}
+scan:
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			wg.Wait()
@@ -128,7 +142,10 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 			continue
 		}
 		for _, it := range items {
-			if skipNames[strings.ToLower(it.Name)] {
+			if err := ctx.Err(); err != nil {
+				break
+			}
+			if skipFile(it.Name) {
 				continue
 			}
 			full := joinPath(dir, it.Name)
@@ -157,8 +174,10 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 					select {
 					case dlSem <- struct{}{}:
 					case <-ctx.Done():
+						// 未取得信号量且已调用 wg.Done()，必须整体退出扫描：
+						// 若继续启动 worker，其退出时会消费他人令牌或永久阻塞在释放信号量处。
 						wg.Done()
-						continue
+						break scan
 					}
 					go func(item alist.FsItem, remotePath string) {
 						defer wg.Done()
@@ -199,8 +218,9 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				// 同上：取消分支不得继续启动 worker。
 				wg.Done()
-				continue
+				break scan
 			}
 			go func(item alist.FsItem, remotePath string) {
 				defer wg.Done()
@@ -224,6 +244,9 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 		}
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return stats, nil, err
+	}
 
 	// 存在任何与生成相关的失败（列目录失败/文件处理失败）时跳过同步删除：
 	// 失败文件不在 generated 集合中，照旧删除会把「远端仍存在」的本地 strm 误清掉。
@@ -322,7 +345,11 @@ func (r *Runner) Snapshot(ctx context.Context, task config.TaskConfig) ([]string
 			return nil, fmt.Errorf("列目录 %s 失败: %w", dir, err)
 		}
 		for _, it := range items {
-			if skipNames[strings.ToLower(it.Name)] {
+			if err := ctx.Err(); err != nil {
+				// 取消必须返回错误而非部分快照：调用方会把成功结果当作基线/监控基准落盘。
+				return nil, err
+			}
+			if skipFile(it.Name) {
 				continue
 			}
 			full := joinPath(dir, it.Name)
@@ -404,10 +431,14 @@ func (r *Runner) downloadOne(ctx context.Context, task config.TaskConfig, basePa
 	}
 	n, err := io.Copy(f, io.LimitReader(resp.Body, 512<<20))
 	if err == nil {
+		expectedSize := item.Size
+		if expectedSize <= 0 && resp.ContentLength > 0 {
+			expectedSize = resp.ContentLength
+		}
 		switch {
-		case item.Size > 0 && n != item.Size:
-			err = fmt.Errorf("下载大小不符: 期望 %d 字节，实际 %d 字节", item.Size, n)
-		case item.Size <= 0 && n == 512<<20:
+		case expectedSize > 0 && n != expectedSize:
+			err = fmt.Errorf("下载大小不符: 期望 %d 字节，实际 %d 字节", expectedSize, n)
+		case expectedSize <= 0 && n == 512<<20:
 			// 远端未提供大小时无法校验完整性，达到上限即视为被截断
 			err = fmt.Errorf("远端未提供文件大小且下载达到 512MB 上限，文件可能被截断")
 		}
@@ -556,6 +587,10 @@ func syncDelete(targetDir string, generated map[string]bool, scanned int, log *s
 
 // cleanEmptyDirs 自底向上删除空目录（保留根目录）。
 func cleanEmptyDirs(root string, log *slog.Logger) {
+	root = filepath.Clean(root)
+	if root == "" || root == "/" || root == "." {
+		return
+	}
 	var dirs []string
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() && p != root {
@@ -589,6 +624,12 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 		basePath = bp
 	}
 
+	if task.Mode == config.ModePathReplace {
+		if err := checkURLPrefix(r.client.BaseURL(), task.URLPrefix); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := os.MkdirAll(task.TargetDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建目标目录失败: %w", err)
 	}
@@ -617,6 +658,8 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
+	// 循环带标签：取消分支需整体退出，不能继续启动 worker。
+inc:
 	for dir, names := range byDir {
 		if err := ctx.Err(); err != nil {
 			wg.Wait()
@@ -637,6 +680,9 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 			}
 		}
 		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				break
+			}
 			it, ok := found[name]
 			if !ok {
 				// 服务端缓存未刷新时可能暂时取不到，记失败；快照不更新，下轮探测重试。
@@ -657,8 +703,9 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 				select {
 				case sem <- struct{}{}:
 				case <-ctx.Done():
+					// 未取得信号量且已调用 wg.Done()，必须整体退出，不能继续启动 worker。
 					wg.Done()
-					continue
+					break inc
 				}
 				go func(item alist.FsItem, remotePath string) {
 					defer wg.Done()
@@ -682,7 +729,7 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 				case dlSem <- struct{}{}:
 				case <-ctx.Done():
 					wg.Done()
-					continue
+					break inc
 				}
 				go func(item alist.FsItem, remotePath string) {
 					defer wg.Done()
@@ -704,6 +751,9 @@ func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, add
 		}
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 
 	// removed：sync_delete 开启时删除本地对应 strm；关闭时仅记录。
 	// 存在任何失败项（列目录/生成/下载失败）时跳过删除：

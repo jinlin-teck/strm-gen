@@ -66,7 +66,7 @@ type TaskConfig struct {
 	Enabled       *bool          `yaml:"enabled" json:"enabled"`               // 是否启用，默认 true；禁用时定时/监控/手动均不运行
 	Cron          string         `yaml:"cron" json:"cron"`                     // 6 段 cron（带秒），留空表示仅手动触发
 	WatchInterval int            `yaml:"watch_interval" json:"watch_interval"` // 变动监控间隔（秒），0 关闭；检测到远端变化后自动生成
-	WatchMode     string         `yaml:"watch_mode" json:"watch_mode"`         // 监控方式：fingerprint（递归指纹）/ dir_count（目录计数）
+	WatchMode     string         `yaml:"watch_mode" json:"watch_mode"`         // 监控方式：tree_diff（树快照对比，唯一监控方式）
 	SourceDir     string         `yaml:"source_dir" json:"source_dir"`
 	TargetDir     string         `yaml:"target_dir" json:"target_dir"`
 	Mode          string         `yaml:"mode" json:"mode"`
@@ -196,6 +196,12 @@ func (c *Config) Validate() error {
 		seen[t.ID] = true
 		if strings.TrimSpace(t.SourceDir) == "" || strings.TrimSpace(t.TargetDir) == "" {
 			return fmt.Errorf("task %q: source_dir / target_dir 不能为空", t.ID)
+		}
+		if !strings.HasPrefix(t.SourceDir, "/") {
+			return fmt.Errorf("task %q: source_dir %q 必须以 / 开头", t.ID, t.SourceDir)
+		}
+		if !filepath.IsAbs(t.TargetDir) {
+			return fmt.Errorf("task %q: target_dir %q 必须为绝对路径", t.ID, t.TargetDir)
 		}
 		mode := t.Mode
 		if mode == "" {

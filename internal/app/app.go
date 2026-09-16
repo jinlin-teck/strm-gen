@@ -172,6 +172,10 @@ func (a *App) watchTask(ctx context.Context, task config.TaskConfig, runner *str
 	interval := time.Duration(task.WatchInterval) * time.Second
 
 	check := func() {
+		// 先读取基准快照再做探测：手动/定时任务可能在探测期间提交新快照，
+		// 若探测后才读取基准，可能拿到比探测结果更新的基准，把已生成产物误判为删除。
+		// 任务执行由 executeTask 串行化，探测到执行期间不会有其他提交穿插。
+		old, hasSnapshot := a.snapshots.Load(task.ID, key)
 		entries, err := runner.Snapshot(ctx, task)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -202,7 +206,6 @@ func (a *App) watchTask(ctx context.Context, task config.TaskConfig, runner *str
 			return false
 		}
 
-		old, hasSnapshot := a.snapshots.Load(task.ID, key)
 		if !hasSnapshot {
 			// 无任何基线快照：only_new 只建基线，其他任务触发一次全量运行。
 			if task.OnlyNew {
@@ -316,6 +319,7 @@ func (a *App) RunTask(ctx context.Context, taskID string) (*strm.Stats, error) {
 					return nil, fmt.Errorf("建立基线快照失败: %w", err)
 				}
 				a.snapshots.Save(taskID, key, entries)
+				a.state.Set(taskID, key, hashEntries(entries))
 				log.Info("已建立基线快照，后续仅处理新增/变化的文件", "files", len(entries))
 				return &strm.Stats{Scanned: len(entries)}, nil
 			}
@@ -325,14 +329,13 @@ func (a *App) RunTask(ctx context.Context, taskID string) (*strm.Stats, error) {
 		if err != nil {
 			return stats, err
 		}
-		// 任务全部成功后才更新基线快照：失败（含单文件失败，Runner 仅统计 Failed）
-		// 保留旧基线，失败的文件不在基线内，下轮运行仍会被处理。
-		if task.OnlyNew {
-			if stats.Failed > 0 {
-				log.Warn("任务存在失败项，基线快照暂不更新，失败文件将在下次运行时重试", "failed", stats.Failed)
-			} else {
-				a.snapshots.Save(taskID, key, entries)
-			}
+		// 任务全部成功后才更新快照与监控指纹：失败（含单文件失败，Runner 仅统计 Failed）
+		// 保留旧状态，失败的文件不在基线内，下轮运行仍会被处理。
+		if stats.Failed > 0 {
+			log.Warn("任务存在失败项，快照暂不更新，失败文件将在下次运行时重试", "failed", stats.Failed)
+		} else if task.OnlyNew || task.WatchInterval > 0 {
+			a.snapshots.Save(taskID, key, entries)
+			a.state.Set(taskID, key, hashEntries(entries))
 		}
 		return stats, nil
 	})

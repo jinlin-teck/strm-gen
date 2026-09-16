@@ -91,19 +91,6 @@ func (s *snapshotStore) Save(taskID string, key uint64, entries []string) {
 	}
 }
 
-// Delete 删除任务快照文件。
-func (s *snapshotStore) Delete(taskID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, ok := s.path(taskID)
-	if !ok {
-		return
-	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		s.log.Warn("删除树快照文件失败", "path", p, "err", err)
-	}
-}
-
 // Prune 移除不在 keep 集合中的任务快照（如任务被删除、关闭监控且未开启 only_new）。
 func (s *snapshotStore) Prune(keep map[string]bool) {
 	s.mu.Lock()

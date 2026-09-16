@@ -142,23 +142,46 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, o
 }
 
 // throttle 保证两次请求之间有最小间隔，等待期间响应 ctx 取消。
+// 锁内仅计算并预留调度触发时间，等待在锁外执行，避免高并发下互斥锁排队阻塞。
 func (c *Client) throttle(ctx context.Context) error {
 	if c.wait <= 0 {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if d := time.Since(c.lastReq); d < c.wait {
-		timer := time.NewTimer(c.wait - d)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	c.lastReq = time.Now()
-	return nil
+	c.mu.Lock()
+	now := time.Now()
+	next := c.lastReq.Add(c.wait)
+	if now.After(next) {
+		next = now
+	}
+	c.lastReq = next
+	c.mu.Unlock()
+
+	delay := time.Until(next)
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		// 撤销队尾预留：取消的请求实际不会发送，不应继续占用后续调度窗口。
+		// 若已有更晚的预约，lastReq 已不等于 next，说明本预约不再是队尾，不能回退。
+		c.mu.Lock()
+		if c.lastReq.Equal(next) {
+			if prev := next.Add(-c.wait); prev.After(time.Now()) {
+				c.lastReq = prev
+			} else {
+				c.lastReq = time.Time{}
+			}
+		}
+		c.mu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func truncate(b []byte, n int) string {

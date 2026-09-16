@@ -541,11 +541,15 @@ $('btn-save-task').onclick = async () => {
   if (!task.id || !task.source_dir || !task.target_dir) {
     toast('任务 ID、源目录、输出目录为必填项', true); return;
   }
-  const list = config.tasks.filter(t => t.id !== editingId);
-  if (editingId === null && config.tasks.some(t => t.id === task.id)) {
-    toast('任务 ID 已存在', true); return;
+  let list;
+  if (editingId === null) {
+    if (config.tasks.some(t => t.id === task.id)) {
+      toast('任务 ID 已存在', true); return;
+    }
+    list = [...config.tasks, task];
+  } else {
+    list = config.tasks.map(t => t.id === editingId ? task : t);
   }
-  list.push(task);
   try {
     await saveConfig({ tasks: list });
     $('modal-mask').classList.remove('show');
