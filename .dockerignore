@@ -4,3 +4,4 @@ dist
 openlist-strm
 *.log
 config.yaml
+baselines

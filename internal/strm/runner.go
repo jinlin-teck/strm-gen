@@ -62,8 +62,8 @@ func checkURLPrefix(baseURL, urlPrefix string) error {
 	return nil
 }
 
-// Run 执行一次全量任务，返回统计与本次扫描到的完整快照条目（"路径:大小"，已排序）。
-// baseline 非空时启用 only_new 基线过滤：基线内且本地文件不存在的远端文件直接跳过；
+// Run 执行一次全量任务，返回统计，only_new 任务还返回本次扫描到的完整基线条目（"路径:大小"，已排序）。
+// baseline 非 nil 时启用 only_new 基线过滤：基线内且本地文件不存在的远端文件直接跳过；
 // 基线内但本地已有产物的文件照常处理（计入 generated，保护 sync_delete 不误删）。
 // ctx 取消时尽快退出。
 func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []string, log *slog.Logger) (*Stats, []string, error) {
@@ -107,8 +107,10 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 	// 与 strm 生成相关的失败数（列目录失败、生成失败；不含伴生下载失败）。
 	// 非零时跳过同步删除，防止部分失败被误判为「远端已删除」而误清空本地。
 	var scanFailed int
-	// 本次扫描到的全部受管文件条目（"路径:大小"），供调用方更新树快照。
-	var entries []string
+	// 远端实际发现的视频数，包含被基线过滤的存量；用于同步删除的空扫描护栏。
+	var remoteVideos int
+	// 本次扫描到的全部受管文件条目（"路径:大小"），仅供 only_new 任务更新基线。
+	entries := make([]string, 0)
 
 	// path_replace 的 url_prefix 若与下载基址（{base_url}/d）没有任何前缀关系，
 	// 则每个文件都必然失败，扫描前直接报错，避免配置错误被放大成逐文件失败。
@@ -131,7 +133,7 @@ scan:
 
 		// refresh=true：手动/cron 触发的全量运行必须看到上游最新状态，
 		// 否则 OpenList 缓存未过期时新增文件扫不出来（only_new 任务尤其致命，
-		// 它要处理的正是基线之后新增的文件）；监控增量路径不受影响（探测已刷新）。
+		// 它要处理的正是基线之后新增的文件）。
 		items, err := r.client.List(ctx, dir, true)
 		if err != nil {
 			log.Warn("列目录失败，跳过", "dir", dir, "err", err)
@@ -157,10 +159,13 @@ scan:
 			if !exts[ext] {
 				// 非视频文件：按需作为伴生文件下载。
 				if downloadExts[ext] {
-					entry := fmt.Sprintf("%s:%d", full, it.Size)
-					mu.Lock()
-					entries = append(entries, entry)
-					mu.Unlock()
+					entry := ""
+					if task.OnlyNew || baselineSet != nil {
+						entry = fmt.Sprintf("%s:%d", full, it.Size)
+					}
+					if task.OnlyNew {
+						entries = append(entries, entry)
+					}
 					// only_new：基线内且本地不存在的伴生文件不下载。
 					if baselineSet != nil && baselineSet[entry] {
 						if local, err := relLocalPath(task, full); err != nil || !fileExists(local) {
@@ -196,10 +201,14 @@ scan:
 				}
 				continue
 			}
-			entry := fmt.Sprintf("%s:%d", full, it.Size)
-			mu.Lock()
-			entries = append(entries, entry)
-			mu.Unlock()
+			remoteVideos++
+			entry := ""
+			if task.OnlyNew || baselineSet != nil {
+				entry = fmt.Sprintf("%s:%d", full, it.Size)
+			}
+			if task.OnlyNew {
+				entries = append(entries, entry)
+			}
 			// only_new：基线内且本地 strm 不存在的存量文件跳过；
 			// 本地已有 strm 的照常处理（计入 generated，防止 sync_delete 误删）。
 			if baselineSet != nil && baselineSet[entry] {
@@ -254,7 +263,7 @@ scan:
 		if scanFailed > 0 {
 			log.Warn("本次运行存在失败项，已跳过同步删除以保护数据", "failed", scanFailed)
 		} else {
-			deleted, err := syncDelete(task.TargetDir, generated, stats.Scanned, log)
+			deleted, err := syncDelete(task.TargetDir, generated, remoteVideos, log)
 			if err != nil {
 				log.Warn("同步删除失败", "err", err)
 			} else {
@@ -300,8 +309,6 @@ func (r *Runner) strmContent(ctx context.Context, task config.TaskConfig, basePa
 	switch task.Mode {
 	case config.ModeAlistPath:
 		return remotePath, nil
-	case config.ModeRawURL:
-		return r.client.RawURL(ctx, remotePath)
 	case config.ModeAlistURL:
 		u := r.downloadURL(task, basePath, item, remotePath, true, true)
 		// 配置了 public_url 时，把直链域名替换为公网地址（签名与路径绑定，换域名仍有效）。
@@ -320,34 +327,39 @@ func (r *Runner) strmContent(ctx context.Context, task config.TaskConfig, basePa
 }
 
 // Snapshot 递归扫描任务源目录，返回全部受管文件（视频 + 伴生）的
-// 排序 "路径:大小" 条目列表，作为 tree_diff 监控的变更对比基准与 only_new 任务的基线。
+// 排序 "路径:大小" 条目列表与扫描到的视频文件数，作为 only_new 任务的基线。
 // 使用 refresh 绕过服务端缓存。
-func (r *Runner) Snapshot(ctx context.Context, task config.TaskConfig) ([]string, error) {
-	exts := map[string]bool{}
+func (r *Runner) Snapshot(ctx context.Context, task config.TaskConfig) ([]string, int, error) {
+	videoExts := map[string]bool{}
 	for _, e := range task.Exts() {
+		videoExts[e] = true
+	}
+	exts := map[string]bool{}
+	for e := range videoExts {
 		exts[e] = true
 	}
 	for e := range task.DownloadExts() {
 		exts[e] = true
 	}
 
-	var entries []string
+	videoCount := 0
+	entries := make([]string, 0)
 	stack := []string{task.SourceDir}
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		dir := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
 		items, err := r.client.List(ctx, dir, true)
 		if err != nil {
-			return nil, fmt.Errorf("列目录 %s 失败: %w", dir, err)
+			return nil, 0, fmt.Errorf("列目录 %s 失败: %w", dir, err)
 		}
 		for _, it := range items {
 			if err := ctx.Err(); err != nil {
-				// 取消必须返回错误而非部分快照：调用方会把成功结果当作基线/监控基准落盘。
-				return nil, err
+				// 取消必须返回错误而非部分快照：调用方会把成功结果当作基线落盘。
+				return nil, 0, err
 			}
 			if skipFile(it.Name) {
 				continue
@@ -357,35 +369,17 @@ func (r *Runner) Snapshot(ctx context.Context, task config.TaskConfig) ([]string
 				stack = append(stack, full)
 				continue
 			}
-			if exts[strings.ToLower(path.Ext(it.Name))] {
+			ext := strings.ToLower(path.Ext(it.Name))
+			if exts[ext] {
 				entries = append(entries, fmt.Sprintf("%s:%d", full, it.Size))
+				if videoExts[ext] {
+					videoCount++
+				}
 			}
 		}
 	}
 	sort.Strings(entries)
-	return entries, nil
-}
-
-// DiffSnapshots 对比两个有序快照（"路径:大小" 条目），返回新增与消失的条目。
-// 同路径大小变化会同时出现在 removed 与 added 中（视为先消失后新增，会重新生成）。
-func DiffSnapshots(old, new []string) (added, removed []string) {
-	i, j := 0, 0
-	for i < len(old) && j < len(new) {
-		switch {
-		case old[i] == new[j]:
-			i++
-			j++
-		case old[i] < new[j]:
-			removed = append(removed, old[i])
-			i++
-		default:
-			added = append(added, new[j])
-			j++
-		}
-	}
-	removed = append(removed, old[i:]...)
-	added = append(added, new[j:]...)
-	return added, removed
+	return entries, videoCount, nil
 }
 
 // downloadOne 下载伴生文件到目标目录同名位置。返回是否真正写入。
@@ -511,14 +505,6 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// entryPath 从 "路径:大小" 快照条目中提取路径（按最后一个冒号分隔，兼容含冒号的文件名）。
-func entryPath(entry string) string {
-	if i := strings.LastIndex(entry, ":"); i >= 0 {
-		return entry[:i]
-	}
-	return entry
-}
-
 // writeFileAtomic 先写临时文件再改名，避免进程中断留下截断文件。
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	tmp := path + ".tmp"
@@ -604,204 +590,4 @@ func cleanEmptyDirs(root string, log *slog.Logger) {
 			log.Debug("清理空目录", "dir", dirs[i])
 		}
 	}
-}
-
-// RunIncremental 依据 tree_diff 的 diff 结果增量执行任务：
-// added 中的新增/变化文件生成 strm（或下载伴生），removed 中消失的视频文件
-// 在 sync_delete 开启时删除本地 strm 并清理空目录（伴生文件不删除，与全量行为一致）。
-// oldTotal 为旧快照条目总数，用于「全部消失」护栏：added 为空且 removed 覆盖全部
-// 旧条目时判定为远端异常，拒绝删除。
-func (r *Runner) RunIncremental(ctx context.Context, task config.TaskConfig, added, removed []string, oldTotal int, log *slog.Logger) (*Stats, error) {
-	stats := &Stats{}
-
-	// path_replace / alist_url 模式与伴生文件下载都需要用户 base_path 来拼下载地址。
-	basePath := ""
-	if task.Mode == config.ModeAlistURL || task.Mode == config.ModePathReplace || task.Download.Enable {
-		bp, err := r.client.Me(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("获取用户信息失败: %w", err)
-		}
-		basePath = bp
-	}
-
-	if task.Mode == config.ModePathReplace {
-		if err := checkURLPrefix(r.client.BaseURL(), task.URLPrefix); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := os.MkdirAll(task.TargetDir, 0o755); err != nil {
-		return nil, fmt.Errorf("创建目标目录失败: %w", err)
-	}
-
-	exts := map[string]bool{}
-	for _, e := range task.Exts() {
-		exts[e] = true
-	}
-	downloadExts := task.DownloadExts()
-
-	// 解析 added 条目，按父目录分组，每组一次 List 拿到 FsItem（含签名）。
-	// 探测刚用 refresh=true 拉取过，这里 refresh=false 命中服务端缓存。
-	byDir := map[string][]string{}
-	for _, e := range added {
-		full := entryPath(e)
-		dir, name := path.Split(full)
-		dir = strings.TrimRight(dir, "/")
-		if dir == "" {
-			dir = "/"
-		}
-		byDir[dir] = append(byDir[dir], name)
-	}
-
-	sem := make(chan struct{}, task.Concurrency)
-	dlSem := make(chan struct{}, max(task.Download.Concurrency, 1))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	// 循环带标签：取消分支需整体退出，不能继续启动 worker。
-inc:
-	for dir, names := range byDir {
-		if err := ctx.Err(); err != nil {
-			wg.Wait()
-			return stats, err
-		}
-		items, err := r.client.List(ctx, dir, false)
-		if err != nil {
-			log.Warn("列目录失败，跳过该目录的新增文件", "dir", dir, "err", err)
-			mu.Lock()
-			stats.Failed += len(names)
-			mu.Unlock()
-			continue
-		}
-		found := map[string]alist.FsItem{}
-		for _, it := range items {
-			if !it.IsDir {
-				found[it.Name] = it
-			}
-		}
-		for _, name := range names {
-			if err := ctx.Err(); err != nil {
-				break
-			}
-			it, ok := found[name]
-			if !ok {
-				// 服务端缓存未刷新时可能暂时取不到，记失败；快照不更新，下轮探测重试。
-				log.Warn("新增文件在目录列表中未找到，将在下次探测时重试", "dir", dir, "name", name)
-				mu.Lock()
-				stats.Failed++
-				mu.Unlock()
-				continue
-			}
-			full := joinPath(dir, name)
-			ext := strings.ToLower(path.Ext(name))
-			switch {
-			case exts[ext]:
-				mu.Lock()
-				stats.Scanned++
-				mu.Unlock()
-				wg.Add(1)
-				select {
-				case sem <- struct{}{}:
-				case <-ctx.Done():
-					// 未取得信号量且已调用 wg.Done()，必须整体退出，不能继续启动 worker。
-					wg.Done()
-					break inc
-				}
-				go func(item alist.FsItem, remotePath string) {
-					defer wg.Done()
-					defer func() { <-sem }()
-					_, ok, err := r.processOne(ctx, task, basePath, item, remotePath, log)
-					mu.Lock()
-					defer mu.Unlock()
-					switch {
-					case err != nil:
-						stats.Failed++
-						log.Warn("生成 strm 失败", "path", remotePath, "err", err)
-					case ok:
-						stats.Created++
-					default:
-						stats.Skipped++
-					}
-				}(it, full)
-			case downloadExts[ext]:
-				wg.Add(1)
-				select {
-				case dlSem <- struct{}{}:
-				case <-ctx.Done():
-					wg.Done()
-					break inc
-				}
-				go func(item alist.FsItem, remotePath string) {
-					defer wg.Done()
-					defer func() { <-dlSem }()
-					downloaded, err := r.downloadOne(ctx, task, basePath, item, remotePath, log)
-					mu.Lock()
-					defer mu.Unlock()
-					switch {
-					case err != nil:
-						stats.Failed++
-						log.Warn("下载伴生文件失败", "path", remotePath, "err", err)
-					case downloaded:
-						stats.Downloaded++
-					}
-				}(it, full)
-			default:
-				log.Debug("忽略不在受管后缀内的新增文件", "path", full)
-			}
-		}
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return stats, err
-	}
-
-	// removed：sync_delete 开启时删除本地对应 strm；关闭时仅记录。
-	// 存在任何失败项（列目录/生成/下载失败）时跳过删除：
-	// 与全量路径的 scanFailed 护栏同理，「同名替换」（removed 旧 + added 新）场景下
-	// 新文件生成失败时照旧删除会把用户仍需要的旧 strm 误清掉。
-	if len(removed) > 0 {
-		// 同名替换（大小变化）的文件同时出现在 added 与 removed 中，
-		// added 阶段已重新生成或保留其 strm，不能再按删除处理。
-		addedPaths := make(map[string]struct{}, len(added))
-		for _, e := range added {
-			addedPaths[entryPath(e)] = struct{}{}
-		}
-		switch {
-		case !task.SyncDelete:
-			log.Info("检测到远端文件消失（sync_delete 关闭，仅记录）", "removed", len(removed))
-		case stats.Failed > 0:
-			log.Warn("本次运行存在失败项，已跳过同步删除以保护数据", "failed", stats.Failed)
-		case len(added) == 0 && oldTotal > 0 && len(removed) >= oldTotal:
-			log.Warn("远端文件全部消失，疑似远端异常，已跳过同步删除以保护数据", "removed", len(removed))
-		default:
-			for _, e := range removed {
-				full := entryPath(e)
-				if _, ok := addedPaths[full]; ok {
-					continue // 同名替换：新增阶段已处理，跳过删除
-				}
-				if !exts[strings.ToLower(path.Ext(full))] {
-					continue // 伴生文件不删除（与全量 sync_delete 行为一致）
-				}
-				local, err := localStrmPath(task, full)
-				if err != nil {
-					log.Warn("路径映射失败，跳过删除", "path", full, "err", err)
-					mu.Lock()
-					stats.Failed++
-					mu.Unlock()
-					continue
-				}
-				if err := os.Remove(local); err == nil {
-					stats.Deleted++
-					log.Info("删除多余 strm", "path", local)
-				} else if !os.IsNotExist(err) {
-					log.Warn("删除失败", "path", local, "err", err)
-					mu.Lock()
-					stats.Failed++
-					mu.Unlock()
-				}
-			}
-			cleanEmptyDirs(task.TargetDir, log)
-		}
-	}
-	return stats, nil
 }

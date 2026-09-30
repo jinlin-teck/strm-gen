@@ -226,27 +226,6 @@ func (c *Client) List(ctx context.Context, path string, refresh bool) ([]FsItem,
 	return data.Content, nil
 }
 
-type fsGetReq struct {
-	Path     string `json:"path"`
-	Password string `json:"password"`
-}
-
-type fsGetData struct {
-	RawURL string `json:"raw_url"`
-}
-
-// RawURL 获取文件的上游存储真实直链。
-func (c *Client) RawURL(ctx context.Context, path string) (string, error) {
-	var data fsGetData
-	if err := c.do(ctx, http.MethodPost, "/api/fs/get", fsGetReq{Path: path}, &data); err != nil {
-		return "", err
-	}
-	if data.RawURL == "" {
-		return "", fmt.Errorf("%s: raw_url 为空", path)
-	}
-	return data.RawURL, nil
-}
-
 type meData struct {
 	BasePath string `json:"base_path"`
 }

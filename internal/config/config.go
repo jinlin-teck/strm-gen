@@ -38,14 +38,12 @@ const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 // STRM 内容模式。
 const (
 	ModeAlistURL    = "alist_url"    // Alist 下载直链 {base_url}/d/...?sign=...
-	ModeRawURL      = "raw_url"      // 上游存储真实直链（调用 /api/fs/get）
 	ModeAlistPath   = "alist_path"   // Alist 内部路径
 	ModePathReplace = "path_replace" // 替换 URL 前缀（可选 URL 编码），得到 Linux 路径；放在最后，供特殊需求使用
 )
 
 var validModes = map[string]bool{
 	ModeAlistURL:    true,
-	ModeRawURL:      true,
 	ModeAlistPath:   true,
 	ModePathReplace: true,
 }
@@ -54,33 +52,26 @@ var validModes = map[string]bool{
 // 避免非法表达式保存成功但任务静默不被注册。
 var cronParser = cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 
-// 监控方式。
-const (
-	WatchTreeDiff = "tree_diff" // 树快照对比：递归快照 diff 出新增/删除/变更明细并增量执行（唯一监控方式）
-)
-
 // TaskConfig 描述一个 STRM 生成任务。
 type TaskConfig struct {
-	ID            string         `yaml:"id" json:"id"`
-	Name          string         `yaml:"name" json:"name"`
-	Enabled       *bool          `yaml:"enabled" json:"enabled"`               // 是否启用，默认 true；禁用时定时/监控/手动均不运行
-	Cron          string         `yaml:"cron" json:"cron"`                     // 6 段 cron（带秒），留空表示仅手动触发
-	WatchInterval int            `yaml:"watch_interval" json:"watch_interval"` // 变动监控间隔（秒），0 关闭；检测到远端变化后自动生成
-	WatchMode     string         `yaml:"watch_mode" json:"watch_mode"`         // 监控方式：tree_diff（树快照对比，唯一监控方式）
-	SourceDir     string         `yaml:"source_dir" json:"source_dir"`
-	TargetDir     string         `yaml:"target_dir" json:"target_dir"`
-	Mode          string         `yaml:"mode" json:"mode"`
-	PublicURL     string         `yaml:"public_url" json:"public_url"` // alist_url 模式：把直链域名替换为公网地址（内网 API 取链、公网播放）
-	URLPrefix     string         `yaml:"url_prefix" json:"url_prefix"` // path_replace 模式：被替换的 URL 前缀
-	PrefixTo      string         `yaml:"prefix_to" json:"prefix_to"`   // path_replace 模式：替换为（留空即仅去除前缀）
-	URLEncode     *bool          `yaml:"url_encode" json:"url_encode"` // path_replace 模式：路径是否 URL 编码，默认 true
-	WithSign      bool           `yaml:"with_sign" json:"with_sign"`   // path_replace 模式：URL 末尾是否附加签名（?sign=），默认 false；prefix_to 仍是 http(s) URL 时才应开启
-	Overwrite     bool           `yaml:"overwrite" json:"overwrite"`
-	Concurrency   int            `yaml:"concurrency" json:"concurrency"`
-	VideoExts     []string       `yaml:"video_exts" json:"video_exts"`   // 留空使用默认视频后缀
-	SyncDelete    bool           `yaml:"sync_delete" json:"sync_delete"` // 删除远端已不存在的本地 strm
-	OnlyNew       bool           `yaml:"only_new" json:"only_new"`       // 仅处理基线后新增/变化的文件；首次运行只建立基线快照，存量不生成
-	Download      DownloadConfig `yaml:"download" json:"download"`       // 伴生文件下载
+	ID          string         `yaml:"id" json:"id"`
+	Name        string         `yaml:"name" json:"name"`
+	Enabled     *bool          `yaml:"enabled" json:"enabled"` // 是否启用，默认 true；禁用时定时/手动均不运行
+	Cron        string         `yaml:"cron" json:"cron"`       // 6 段 cron（带秒），留空表示仅手动触发
+	SourceDir   string         `yaml:"source_dir" json:"source_dir"`
+	TargetDir   string         `yaml:"target_dir" json:"target_dir"`
+	Mode        string         `yaml:"mode" json:"mode"`
+	PublicURL   string         `yaml:"public_url" json:"public_url"` // alist_url 模式：把直链域名替换为公网地址（内网 API 取链、公网播放）
+	URLPrefix   string         `yaml:"url_prefix" json:"url_prefix"` // path_replace 模式：被替换的 URL 前缀
+	PrefixTo    string         `yaml:"prefix_to" json:"prefix_to"`   // path_replace 模式：替换为（留空即仅去除前缀）
+	URLEncode   *bool          `yaml:"url_encode" json:"url_encode"` // path_replace 模式：路径是否 URL 编码，默认 true
+	WithSign    bool           `yaml:"with_sign" json:"with_sign"`   // path_replace 模式：URL 末尾是否附加签名（?sign=），默认 false；prefix_to 仍是 http(s) URL 时才应开启
+	Overwrite   bool           `yaml:"overwrite" json:"overwrite"`
+	Concurrency int            `yaml:"concurrency" json:"concurrency"`
+	VideoExts   []string       `yaml:"video_exts" json:"video_exts"`   // 留空使用默认视频后缀
+	SyncDelete  bool           `yaml:"sync_delete" json:"sync_delete"` // 删除远端已不存在的本地 strm
+	OnlyNew     bool           `yaml:"only_new" json:"only_new"`       // 仅处理基线后新增/变化的文件；首次运行只建立基线快照，存量不生成
+	Download    DownloadConfig `yaml:"download" json:"download"`       // 伴生文件下载
 }
 
 // DownloadConfig 描述伴生文件（字幕/图片/NFO 等）下载。
@@ -224,9 +215,6 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("task %q: public_url 必须以 http:// 或 https:// 开头", t.ID)
 			}
 		}
-		if t.WatchMode != "" && t.WatchMode != WatchTreeDiff {
-			return fmt.Errorf("task %q: 非法 watch_mode %q（当前仅支持 tree_diff）", t.ID, t.WatchMode)
-		}
 		if t.Cron != "" {
 			if _, err := cronParser.Parse(t.Cron); err != nil {
 				return fmt.Errorf("task %q: cron 表达式非法: %w", t.ID, err)
@@ -278,18 +266,6 @@ func (c *Config) Normalize() {
 		t.PublicURL = strings.TrimRight(strings.TrimSpace(t.PublicURL), "/")
 		if t.Concurrency <= 0 {
 			t.Concurrency = 50
-		}
-		if t.WatchInterval < 0 {
-			t.WatchInterval = 0
-		}
-		if t.WatchInterval > 0 && t.WatchInterval < 10 {
-			t.WatchInterval = 10 // 防止过密轮询打爆服务器
-		}
-		// watch_mode 迁移：仅旧值 fingerprint / dir_count / 空统一为 tree_diff（唯一监控方式）；
-		// 其他值可能是拼写错误，原样保留，交给 Validate 报错。
-		switch t.WatchMode {
-		case "", "fingerprint", "dir_count":
-			t.WatchMode = WatchTreeDiff
 		}
 		if t.Download.Enable && t.Download.Concurrency <= 0 {
 			t.Download.Concurrency = 5

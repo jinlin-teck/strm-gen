@@ -162,11 +162,6 @@
         <label>Cron 表达式（6 段：秒 分 时 日 月 星期）</label>
         <input id="t-cron" placeholder="0 0 3 * * * （留空表示仅手动触发）">
       </div>
-      <div class="field">
-        <label>变动监控间隔（秒）</label>
-        <input id="t-watch" type="number" min="0" placeholder="0">
-        <span class="hint">0 关闭；检测到远端文件变化后自动生成，最小 10 秒。监控方式为树快照对比（tree_diff），尽量不要监控过大的网盘目录</span>
-      </div>
       <div class="field full">
         <label>OpenList 源目录 *</label>
         <input id="t-source" placeholder="/nas/movies">
@@ -178,8 +173,7 @@
       <div class="field">
         <label>STRM 内容模式</label>
         <select id="t-mode">
-          <option value="alist_url">alist_url — OpenList 直链（完整 URL，流量走 OpenList）</option>
-          <option value="raw_url">raw_url — 上游 CDN 直链（流量不走 OpenList）</option>
+          <option value="alist_url">alist_url — OpenList 下载地址（完整 URL）</option>
           <option value="alist_path">alist_path — OpenList 内部路径（挂载后播放）</option>
           <option value="path_replace">path_replace — 替换 URL 前缀（最灵活）</option>
         </select>
@@ -208,7 +202,7 @@
         <label>视频后缀（逗号分隔，留空用默认）</label>
         <input id="t-exts" placeholder=".mp4, .mkv, .ts">
       </div>
-      <label class="check-row"><input type="checkbox" id="t-enabled" checked> 启用任务（禁用后定时/监控/手动均不会运行）</label>
+      <label class="check-row"><input type="checkbox" id="t-enabled" checked> 启用任务（禁用后定时/手动均不会运行）</label>
       <label class="check-row"><input type="checkbox" id="t-overwrite"> 覆盖已存在的 strm / 伴生文件</label>
       <label class="check-row"><input type="checkbox" id="t-sync"> 同步删除远端已不存在的本地 strm</label>
       <label class="check-row"><input type="checkbox" id="t-only-new"> 仅处理新增文件（首次运行仅建立基线，之后只生成新增/变化文件的 strm）</label>
@@ -244,7 +238,7 @@
 <div class="modal-mask" id="copy-mask">
   <div class="modal" style="max-width:480px">
     <h3>复制任务</h3>
-    <p style="font-size:14px;color:var(--muted)">副本将默认禁用，并清空定时、监控与同步删除，避免与原任务冲突；保存后请修改输出目录等配置再启用。</p>
+    <p style="font-size:14px;color:var(--muted)">副本将默认禁用，并清空定时与同步删除，避免与原任务冲突；保存后请修改输出目录等配置再启用。</p>
     <div class="field" style="margin-top:12px">
       <label>新任务 ID *</label>
       <input id="copy-id" placeholder="movie-copy">
@@ -289,8 +283,8 @@ function fmtTime(iso) {
 }
 
 const MODE_LABEL = {
-  alist_url: 'Alist 直链', path_replace: '前缀替换',
-  raw_url: '上游直链', alist_path: 'Alist 路径',
+  alist_url: 'OpenList 地址', path_replace: '前缀替换',
+  alist_path: 'OpenList 路径',
 };
 
 function renderTasks() {
@@ -331,8 +325,7 @@ function renderTasks() {
         ${t.enabled === false ? '<span class="badge red">已禁用</span>' : ''}
         <span class="badge">${esc(MODE_LABEL[t.mode] || t.mode)}</span>
         ${t.cron ? `<span class="badge amber" title="cron">⏱ ${esc(t.cron)}</span>` : ''}
-        ${t.watch_interval ? `<span class="badge green" title="变动监控">👁 ${t.watch_interval}s</span>` : ''}
-        ${!t.cron && !t.watch_interval ? '<span class="badge gray">仅手动</span>' : ''}
+        ${!t.cron ? '<span class="badge gray">仅手动</span>' : ''}
         ${t.overwrite ? '<span class="badge gray">覆盖</span>' : ''}
         ${t.sync_delete ? '<span class="badge gray">同步删除</span>' : ''}
         ${t.only_new ? '<span class="badge gray">仅新增</span>' : ''}
@@ -452,12 +445,11 @@ $('btn-copy-confirm').onclick = async () => {
   const dup = JSON.parse(JSON.stringify(copySrc));
   dup.id = newId;
   dup.name = `${copySrc.name || copySrc.id} 副本`;
-  // 副本默认禁用，并清空定时/监控/同步删除，避免与原任务冲突
+  // 副本默认禁用，并清空定时/同步删除，避免与原任务冲突
   // （副本启用时若 target_dir 仍与开启 sync_delete 的任务重叠，会被后端 Validate 拒绝）
   dup.enabled = false;
   dup.sync_delete = false;
   dup.cron = '';
-  dup.watch_interval = 0;
   btn.disabled = true;
   try {
     await saveConfig({ tasks: [...config.tasks, dup] });
@@ -482,10 +474,9 @@ function openTaskModal(task) {
   $('t-id').disabled = !!task;
   $('t-name').value = task?.name || '';
   $('t-cron').value = task?.cron || '';
-  $('t-watch').value = task?.watch_interval || 0;
   $('t-source').value = task?.source_dir || '';
   $('t-target').value = task?.target_dir || '';
-  $('t-mode').value = task?.mode === 'local_path' ? 'path_replace' : (task?.mode || 'alist_url');
+  $('t-mode').value = task?.mode || 'alist_url';
   $('t-mode').onchange();
   $('t-public-url').value = task?.public_url || '';
   $('t-prefix').value = task?.url_prefix || '';
@@ -515,7 +506,6 @@ $('btn-save-task').onclick = async () => {
     name: $('t-name').value.trim(),
     enabled: $('t-enabled').checked,
     cron: $('t-cron').value.trim(),
-    watch_interval: parseInt($('t-watch').value) || 0,
     source_dir: $('t-source').value.trim(),
     target_dir: $('t-target').value.trim(),
     mode: $('t-mode').value,

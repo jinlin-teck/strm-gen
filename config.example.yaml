@@ -10,14 +10,11 @@ alist:
 tasks:
   - id: "movie"                           # 任务唯一 ID
     name: "电影"                          # 显示名称
-    enabled: true                         # 是否启用；禁用后定时/监控/手动均不会运行
+    enabled: true                         # 是否启用；禁用后定时/手动均不会运行
     cron: "0 0 3 * * *"                   # 6 段 cron（秒 分 时 日 月 星期），留空则仅手动触发
-    watch_interval: 0                     # 变动监控间隔（秒），0 关闭；检测到远端变化后自动生成（最小 10）
-    watch_mode: "tree_diff"               # 监控方式：tree_diff 树快照对比（唯一方式；diff 出新增/删除/变更明细并增量执行）
-                                          #            每轮需递归列出源目录全部文件，尽量不要监控过大的网盘目录
     source_dir: "/nas/movies"             # OpenList 上的源目录
     target_dir: "/media/movies"           # 本地 strm 输出目录
-    mode: "path_replace"                  # strm 内容模式：alist_url（默认）/ raw_url / alist_path / path_replace
+    mode: "path_replace"                  # strm 内容模式：alist_url（默认）/ alist_path / path_replace
     public_url: ""                        # alist_url：把直链域名替换为该公网地址（内网 API 取链、公网播放；签名仍有效），留空不替换
     url_prefix: "https://alist.example.com/d/nas"  # path_replace：被替换的 URL 前缀（url_encode 为 true 时按编码后的形式匹配，路径含中文等非 ASCII 字符时前缀也需是编码后形式）
     prefix_to: ""                         # path_replace：替换为（留空即仅去除前缀；可填挂载路径如 /mnt/rclone/nas，或另一个 OpenList 域名前缀，实现多网盘路径转换）

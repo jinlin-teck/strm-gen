@@ -8,7 +8,10 @@ dist/
 # 运行日志
 *.log
 
-# 运行时生成的监控状态
+# only_new 运行时基线
+baselines/
+
+# 旧版本运行文件（保留忽略，避免升级后误提交）
 watch-state.json
 watch-snapshots/
 

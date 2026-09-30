@@ -62,26 +62,6 @@ func TestIsPathTraversal(t *testing.T) {
 	}
 }
 
-func TestDiffSnapshots(t *testing.T) {
-	oldSnap := []string{
-		"/movie/a.mp4:100",
-		"/movie/b.mp4:200",
-		"/movie/c.mp4:300",
-	}
-	newSnap := []string{
-		"/movie/b.mp4:200",
-		"/movie/c.mp4:350", // 大小变化
-		"/movie/d.mp4:400", // 新增
-	}
-	added, removed := DiffSnapshots(oldSnap, newSnap)
-	if len(removed) != 2 || removed[0] != "/movie/a.mp4:100" || removed[1] != "/movie/c.mp4:300" {
-		t.Errorf("unexpected removed: %v", removed)
-	}
-	if len(added) != 2 || added[0] != "/movie/c.mp4:350" || added[1] != "/movie/d.mp4:400" {
-		t.Errorf("unexpected added: %v", added)
-	}
-}
-
 func TestCleanEmptyDirsSafety(t *testing.T) {
 	log := slog.Default()
 	cleanEmptyDirs("/", log)
