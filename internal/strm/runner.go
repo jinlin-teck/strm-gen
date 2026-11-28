@@ -3,6 +3,7 @@ package strm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,6 +54,12 @@ func skipFile(name string) bool {
 	return skipNames[strings.ToLower(name)] || strings.HasPrefix(name, "._")
 }
 
+// invalidRemoteName 判断远端条目名是否非法（空串、"."、".." 或含路径分隔符），
+// 防止 DFS 陷入死循环或构造越界路径。
+func invalidRemoteName(name string) bool {
+	return name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\")
+}
+
 // checkURLPrefix 检查 path_replace 模式的 url_prefix 是否与下载基址匹配。
 func checkURLPrefix(baseURL, urlPrefix string) error {
 	dlBase := baseURL + "/d"
@@ -98,7 +105,7 @@ func (r *Runner) Run(ctx context.Context, task config.TaskConfig, baseline []str
 		}
 	}
 
-	sem := make(chan struct{}, task.Concurrency)
+	sem := make(chan struct{}, max(task.Concurrency, 1))
 	dlSem := make(chan struct{}, max(task.Download.Concurrency, 1))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -146,6 +153,10 @@ scan:
 		for _, it := range items {
 			if err := ctx.Err(); err != nil {
 				break
+			}
+			if invalidRemoteName(it.Name) {
+				log.Warn("跳过非法远端文件名", "dir", dir, "name", it.Name)
+				continue
 			}
 			if skipFile(it.Name) {
 				continue
@@ -257,17 +268,22 @@ scan:
 		return stats, nil, err
 	}
 
-	// 存在任何与生成相关的失败（列目录失败/文件处理失败）时跳过同步删除：
-	// 失败文件不在 generated 集合中，照旧删除会把「远端仍存在」的本地 strm 误清掉。
+	// 存在任何与生成相关的失败（列目录失败/文件处理失败）或远端无视频时跳过同步删除：
+	// 失败文件不在 generated 集合中，照旧删除会把「远端仍存在」的本地 strm 误清掉；
+	// 远端 0 视频时跳过可防止 OpenList 异常导致误清空。
 	if task.SyncDelete {
-		if scanFailed > 0 {
+		switch {
+		case scanFailed > 0:
 			log.Warn("本次运行存在失败项，已跳过同步删除以保护数据", "failed", scanFailed)
-		} else {
-			deleted, err := syncDelete(task.TargetDir, generated, remoteVideos, log)
+		case remoteVideos == 0:
+			log.Warn("本次扫描到 0 个视频文件，已跳过同步删除以保护数据")
+		default:
+			deleted, delFailed, err := syncDelete(task.TargetDir, generated, log)
+			stats.Deleted = deleted
+			stats.Failed += delFailed
 			if err != nil {
+				stats.Failed++
 				log.Warn("同步删除失败", "err", err)
-			} else {
-				stats.Deleted = deleted
 			}
 		}
 	}
@@ -277,6 +293,9 @@ scan:
 
 // processOne 处理单个视频文件。返回本地 strm 路径与是否新写入。
 func (r *Runner) processOne(ctx context.Context, task config.TaskConfig, basePath string, item alist.FsItem, remotePath string, log *slog.Logger) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
 	local, err := localStrmPath(task, remotePath)
 	if err != nil {
 		return "", false, err
@@ -288,7 +307,7 @@ func (r *Runner) processOne(ctx context.Context, task config.TaskConfig, basePat
 		}
 	}
 
-	content, err := r.strmContent(ctx, task, basePath, item, remotePath)
+	content, err := r.strmContent(task, basePath, item, remotePath)
 	if err != nil {
 		return local, false, err
 	}
@@ -305,19 +324,19 @@ func (r *Runner) processOne(ctx context.Context, task config.TaskConfig, basePat
 }
 
 // strmContent 按模式计算 .strm 文件内容。
-func (r *Runner) strmContent(ctx context.Context, task config.TaskConfig, basePath string, item alist.FsItem, remotePath string) (string, error) {
+func (r *Runner) strmContent(task config.TaskConfig, basePath string, item alist.FsItem, remotePath string) (string, error) {
 	switch task.Mode {
 	case config.ModeAlistPath:
 		return remotePath, nil
 	case config.ModeAlistURL:
-		u := r.downloadURL(task, basePath, item, remotePath, true, true)
+		u := r.downloadURL(basePath, item, remotePath, true, true)
 		// 配置了 public_url 时，把直链域名替换为公网地址（签名与路径绑定，换域名仍有效）。
 		if task.PublicURL != "" {
 			u = strings.Replace(u, r.client.BaseURL(), task.PublicURL, 1)
 		}
 		return u, nil
 	case config.ModePathReplace:
-		raw := r.downloadURL(task, basePath, item, remotePath, task.WithSign, task.EncodeEnabled())
+		raw := r.downloadURL(basePath, item, remotePath, task.WithSign, task.EncodeEnabled())
 		if !strings.HasPrefix(raw, task.URLPrefix) {
 			return "", fmt.Errorf("URL %q 不包含前缀 %q", stripQuery(raw), task.URLPrefix)
 		}
@@ -361,7 +380,7 @@ func (r *Runner) Snapshot(ctx context.Context, task config.TaskConfig) ([]string
 				// 取消必须返回错误而非部分快照：调用方会把成功结果当作基线落盘。
 				return nil, 0, err
 			}
-			if skipFile(it.Name) {
+			if invalidRemoteName(it.Name) || skipFile(it.Name) {
 				continue
 			}
 			full := joinPath(dir, it.Name)
@@ -396,9 +415,9 @@ func (r *Runner) downloadOne(ctx context.Context, task config.TaskConfig, basePa
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		r.downloadURL(task, basePath, item, remotePath, true, true), nil)
+		r.downloadURL(basePath, item, remotePath, true, true), nil)
 	if err != nil {
-		return false, err
+		return false, sanitizeURLError(err)
 	}
 	// 网盘（如 115）的下载签名与 UA 绑定，取链与跳转后的下载必须带一致的 UA，
 	// 且 Go 默认 UA 会被 115 拒绝，必须使用配置的用户代理。
@@ -407,7 +426,7 @@ func (r *Runner) downloadOne(ctx context.Context, task config.TaskConfig, basePa
 	}
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return false, err
+		return false, sanitizeURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -417,12 +436,18 @@ func (r *Runner) downloadOne(ctx context.Context, task config.TaskConfig, basePa
 	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 		return false, err
 	}
-	// 写临时文件成功后再改名，失败不留半截文件；限制最大 512MB 防异常响应写爆磁盘。
-	tmp := local + ".tmp"
-	f, err := os.Create(tmp)
+	// 写唯一临时文件成功后再改名，失败不留半截文件；限制最大 512MB 防异常响应写爆磁盘。
+	f, err := os.CreateTemp(filepath.Dir(local), filepath.Base(local)+".*.tmp")
 	if err != nil {
 		return false, err
 	}
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
 	n, err := io.Copy(f, io.LimitReader(resp.Body, 512<<20))
 	if err == nil {
 		expectedSize := item.Size
@@ -437,24 +462,26 @@ func (r *Runner) downloadOne(ctx context.Context, task config.TaskConfig, basePa
 			err = fmt.Errorf("远端未提供文件大小且下载达到 512MB 上限，文件可能被截断")
 		}
 	}
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
 		return false, err
 	}
 	if err := os.Rename(tmp, local); err != nil {
-		_ = os.Remove(tmp)
 		return false, err
 	}
+	renamed = true
 	log.Debug("下载伴生文件", "local", local)
 	return true, nil
 }
 
 // downloadURL 拼接 {base_url}/d{base_path}{full_path}，withSign 时附加签名参数，
 // encode 为 false 时路径不做 URL 编码（用于生成明文 Linux 路径）。
-func (r *Runner) downloadURL(task config.TaskConfig, basePath string, item alist.FsItem, remotePath string, withSign, encode bool) string {
+func (r *Runner) downloadURL(basePath string, item alist.FsItem, remotePath string, withSign, encode bool) string {
 	abs := strings.TrimRight(basePath, "/") + ensureSlash(remotePath)
 	if encode {
 		abs = encodePath(abs)
@@ -505,17 +532,44 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// writeFileAtomic 先写临时文件再改名，避免进程中断留下截断文件。
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+// writeFileAtomic 先写唯一临时文件再改名，避免并发竞态或进程中断留下截断文件。
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return err
 	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	renamed = true
 	return nil
+}
+
+// sanitizeURLError 去除 *url.Error 中 URL 的查询串（如 ?sign=），防止签名进入日志。
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{Op: ue.Op, URL: stripQuery(ue.URL), Err: ue.Err}
+	}
+	return err
 }
 
 // stripQuery 去掉 URL 查询串（含 ?sign= 临时签名），避免签名进入日志。
@@ -541,22 +595,22 @@ func ensureSlash(p string) string {
 }
 
 // syncDelete 删除 targetDir 下不在 generated 集合中的 .strm 文件并清理空目录。
-// scanned==0 时拒绝删除，防止 Alist 异常导致误清空。
-func syncDelete(targetDir string, generated map[string]bool, scanned int, log *slog.Logger) (int, error) {
-	if scanned == 0 {
-		return 0, fmt.Errorf("本次扫描到 0 个视频文件，已跳过删除以保护数据")
+func syncDelete(targetDir string, generated map[string]bool, log *slog.Logger) (deleted int, failed int, err error) {
+	clean := filepath.Clean(targetDir)
+	if clean == "" || clean == "." || filepath.Dir(clean) == clean {
+		return 0, 0, fmt.Errorf("拒绝在根目录或当前目录执行同步删除: %q", targetDir)
 	}
-	deleted := 0
-	err := filepath.WalkDir(targetDir, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = filepath.WalkDir(targetDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.IsDir() || strings.ToLower(filepath.Ext(p)) != ".strm" {
 			return nil
 		}
 		if !generated[p] {
-			if err := os.Remove(p); err != nil {
-				log.Warn("删除失败", "path", p, "err", err)
+			if rmErr := os.Remove(p); rmErr != nil {
+				failed++
+				log.Warn("删除失败", "path", p, "err", rmErr)
 				return nil
 			}
 			deleted++
@@ -565,10 +619,10 @@ func syncDelete(targetDir string, generated map[string]bool, scanned int, log *s
 		return nil
 	})
 	if err != nil {
-		return deleted, err
+		return deleted, failed, err
 	}
 	cleanEmptyDirs(targetDir, log)
-	return deleted, nil
+	return deleted, failed, nil
 }
 
 // cleanEmptyDirs 自底向上删除空目录（保留根目录）。

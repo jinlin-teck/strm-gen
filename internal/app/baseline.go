@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -28,9 +29,12 @@ func newBaselineStore(dir string, log *slog.Logger) *baselineStore {
 	return &baselineStore{dir: dir, log: log}
 }
 
-// path 返回任务快照文件路径；taskID 越出快照目录（含路径分隔符等）时返回 false，
+// path 返回任务快照文件路径；taskID 非法或越出快照目录时返回 false，
 // 调用方按「无快照」降级处理。
 func (s *baselineStore) path(taskID string) (string, bool) {
+	if taskID == "" || taskID == "." || taskID == ".." || strings.ContainsAny(taskID, "/\\") {
+		return "", false
+	}
 	p := filepath.Join(s.dir, taskID+".json")
 	if filepath.Dir(p) != filepath.Clean(s.dir) {
 		return "", false
@@ -64,36 +68,51 @@ func (s *baselineStore) Load(taskID string, key uint64) ([]string, bool) {
 	return f.Entries, true
 }
 
-// Save 写入任务快照（临时文件 + rename 原子写）。
-func (s *baselineStore) Save(taskID string, key uint64, entries []string) {
+// Save 写入任务快照（唯一临时文件 + rename 原子写）。
+func (s *baselineStore) Save(taskID string, key uint64, entries []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.path(taskID)
 	if !ok {
-		s.log.Warn("任务 ID 无法映射为快照文件名，快照未保存", "task", taskID)
-		return
+		return fmt.Errorf("任务 ID %q 无法映射为快照文件名", taskID)
 	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		s.log.Warn("创建快照目录失败", "dir", s.dir, "err", err)
-		return
+		return fmt.Errorf("创建快照目录 %s 失败: %w", s.dir, err)
 	}
 	if entries == nil {
 		entries = []string{}
 	}
 	raw, err := json.Marshal(baselineFile{Key: key, Entries: entries})
 	if err != nil {
-		return
+		return fmt.Errorf("序列化基线快照失败: %w", err)
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		s.log.Warn("写入基线快照文件失败", "path", p, "err", err)
-		return
+	f, err := os.CreateTemp(s.dir, taskID+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建基线临时文件失败: %w", err)
+	}
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("写入基线快照 %s 失败: %w", p, err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("设置基线快照权限 %s 失败: %w", p, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("关闭基线快照 %s 失败: %w", p, err)
 	}
 	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		s.log.Warn("写入基线快照文件失败", "path", p, "err", err)
+		return fmt.Errorf("保存基线快照 %s 失败: %w", p, err)
 	}
+	renamed = true
+	return nil
 }
 
 // Prune 移除不在 keep 集合中的任务快照（如任务被删除、关闭 only_new）。

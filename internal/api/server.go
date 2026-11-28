@@ -5,10 +5,13 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
+	"mime"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"openlist-strm/internal/app"
@@ -60,6 +63,14 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := checkJSONContentType(r); err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
 	var cfg config.Config
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	dec.DisallowUnknownFields() // 拒绝未知字段，配置项拼写错误时直接报错而非静默忽略
@@ -110,27 +121,22 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runTask(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	id := r.PathValue("id")
-	cfg := s.app.Config()
-	t := cfg.Task(id)
-	if t == nil {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("任务 %q 不存在", id))
-		return
-	}
-	if !t.IsEnabled() {
-		writeError(w, http.StatusConflict, fmt.Sprintf("任务 %q 已禁用，无法运行", id))
-		return
-	}
-	if st, ok := s.app.Statuses()[id]; ok && st.Running {
-		writeError(w, http.StatusConflict, fmt.Sprintf("任务 %q 正在运行中", id))
-		return
-	}
-	// 异步执行，立即返回；状态通过 GET /api/tasks 轮询。
-	go func() {
-		if _, err := s.app.RunTask(context.Background(), id); err != nil {
-			slog.Warn("手动触发任务结束", "task", id, "err", err)
+	if err := s.app.StartTask(id); err != nil {
+		switch {
+		case errors.Is(err, app.ErrTaskNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, app.ErrTaskDisabled), errors.Is(err, app.ErrTaskRunning):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, err.Error())
 		}
-	}()
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "started"})
 }
 
@@ -141,14 +147,38 @@ type testReq struct {
 }
 
 func (s *Server) testAlist(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := checkJSONContentType(r); err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
 	var req testReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	baseURL := config.NormalizeBaseURL(req.BaseURL)
+	if baseURL == "" {
+		writeError(w, http.StatusBadRequest, "base_url 不能为空")
+		return
+	}
+	if u, err := url.Parse(baseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeError(w, http.StatusBadRequest, "base_url 非法，必须为有效的 http(s) 地址")
+		return
+	}
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		writeError(w, http.StatusBadRequest, "token 不能为空")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := app.TestAlist(ctx, req.BaseURL, req.Token, req.UserAgent); err != nil {
+	if err := app.TestAlist(ctx, baseURL, token, strings.TrimSpace(req.UserAgent)); err != nil {
 		writeError(w, http.StatusBadGateway, "连接失败: "+err.Error())
 		return
 	}
@@ -156,6 +186,34 @@ func (s *Server) testAlist(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- helpers ---
+
+func checkSameOrigin(r *http.Request) error {
+	if sec := r.Header.Get("Sec-Fetch-Site"); sec != "" {
+		if sec != "same-origin" && sec != "none" {
+			return fmt.Errorf("拒绝跨站请求")
+		}
+		return nil
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return fmt.Errorf("拒绝跨站请求")
+		}
+	}
+	return nil
+}
+
+func checkJSONContentType(r *http.Request) error {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return nil
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil || mediaType != "application/json" {
+		return fmt.Errorf("Content-Type 必须为 application/json")
+	}
+	return nil
+}
 
 func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"version": version})

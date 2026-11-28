@@ -3,11 +3,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +20,13 @@ import (
 	"openlist-strm/internal/alist"
 	"openlist-strm/internal/config"
 	"openlist-strm/internal/strm"
+)
+
+// 供 HTTP 层映射状态码的任务控制哨兵错误。
+var (
+	ErrTaskNotFound = errors.New("任务不存在")
+	ErrTaskDisabled = errors.New("任务已禁用")
+	ErrTaskRunning  = errors.New("任务正在运行中")
 )
 
 // TaskStatus 是任务的运行时状态（仅存内存）。
@@ -46,6 +56,11 @@ type App struct {
 
 	statusMu sync.Mutex
 	status   map[string]*TaskStatus
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	closed bool
 }
 
 // New 加载配置并启动调度器。
@@ -54,6 +69,7 @@ func New(cfgPath string, log *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
 		cfgPath:   cfgPath,
 		log:       log,
@@ -61,6 +77,8 @@ func New(cfgPath string, log *slog.Logger) (*App, error) {
 		entries:   map[string]cron.EntryID{},
 		baselines: newBaselineStore(filepath.Join(filepath.Dir(cfgPath), "baselines"), log),
 		status:    map[string]*TaskStatus{},
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 	a.applyConfig(cfg)
 	a.sched.Start()
@@ -84,7 +102,7 @@ func (a *App) applyConfig(cfg *config.Config) {
 		}
 		taskID := t.ID
 		entryID, err := a.sched.AddFunc(t.Cron, func() {
-			if _, err := a.RunTask(context.Background(), taskID); err != nil {
+			if _, err := a.RunTask(a.ctx, taskID); err != nil {
 				a.log.Warn("定时任务执行失败", "task", taskID, "err", err)
 			}
 		})
@@ -96,18 +114,37 @@ func (a *App) applyConfig(cfg *config.Config) {
 		a.log.Info("注册定时任务", "task", t.ID, "cron", t.Cron)
 	}
 
-	keep := make(map[string]bool)
+	keepBaseline := make(map[string]bool)
+	keepStatus := make(map[string]bool, len(cfg.Tasks))
 	for _, t := range cfg.Tasks {
+		keepStatus[t.ID] = true
 		if t.OnlyNew {
-			keep[t.ID] = true
+			keepBaseline[t.ID] = true
 		}
 	}
-	a.baselines.Prune(keep)
+	a.baselines.Prune(keepBaseline)
+
+	a.statusMu.Lock()
+	for id, st := range a.status {
+		if !keepStatus[id] && !st.Running {
+			delete(a.status, id)
+		}
+	}
+	a.statusMu.Unlock()
 }
 
 // baselineKey 计算基线配置指纹；影响扫描或产物映射的配置变化时，旧基线失效。
 // 名称、调度、启用状态、并发数、执行策略及请求认证参数不影响基线，不纳入指纹。
 func baselineKey(alistCfg config.AlistConfig, t config.TaskConfig) uint64 {
+	alistCfg.BaseURL = config.NormalizeBaseURL(alistCfg.BaseURL)
+	t.SourceDir = strings.TrimSpace(t.SourceDir)
+	if strings.HasPrefix(t.SourceDir, "/") {
+		t.SourceDir = path.Clean(t.SourceDir)
+	}
+	t.TargetDir = strings.TrimSpace(t.TargetDir)
+	if t.TargetDir != "" {
+		t.TargetDir = filepath.Clean(t.TargetDir)
+	}
 	t.Name = ""
 	t.Cron = ""
 	t.Enabled = nil
@@ -129,6 +166,8 @@ func baselineKey(alistCfg config.AlistConfig, t config.TaskConfig) uint64 {
 	}
 	if t.Mode != config.ModeAlistURL {
 		t.PublicURL = ""
+	} else {
+		t.PublicURL = strings.TrimRight(strings.TrimSpace(t.PublicURL), "/")
 	}
 
 	// 规范化后缀列表与伴生下载配置，避免等价书写或无关开关差异导致指纹漂移。
@@ -188,25 +227,20 @@ func (a *App) NextRuns() map[string]time.Time {
 	return out
 }
 
-// RunTask 同步执行一次全量任务；同一任务并发执行会被拒绝。
-// only_new 任务无有效基线快照时，本次仅建立基线，不生成任何文件。
-func (a *App) RunTask(ctx context.Context, taskID string) (stats *strm.Stats, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+// prepareTask 同步校验任务状态并原子占位 Running=true 与 wg.Add(1)，防止并发触发 TOCTOU 或与 Close 竞态。
+func (a *App) prepareTask(taskID string) (config.AlistConfig, config.TaskConfig, *strm.Runner, *TaskStatus, error) {
 	a.mu.RLock()
-	cfg := a.cfg
-	runner := a.runner
-	a.mu.RUnlock()
-
-	t := cfg.Task(taskID)
+	defer a.mu.RUnlock()
+	if a.closed {
+		return config.AlistConfig{}, config.TaskConfig{}, nil, nil, context.Canceled
+	}
+	t := a.cfg.Task(taskID)
 	if t == nil {
-		return nil, fmt.Errorf("任务 %q 不存在", taskID)
+		return config.AlistConfig{}, config.TaskConfig{}, nil, nil, fmt.Errorf("%w: %q", ErrTaskNotFound, taskID)
 	}
 	if !t.IsEnabled() {
-		return nil, fmt.Errorf("任务 %q 已禁用", taskID)
+		return config.AlistConfig{}, config.TaskConfig{}, nil, nil, fmt.Errorf("%w: %q", ErrTaskDisabled, taskID)
 	}
-	task := *t
 
 	a.statusMu.Lock()
 	st := a.status[taskID]
@@ -216,7 +250,7 @@ func (a *App) RunTask(ctx context.Context, taskID string) (stats *strm.Stats, er
 	}
 	if st.Running {
 		a.statusMu.Unlock()
-		return nil, fmt.Errorf("任务 %q 正在运行中", taskID)
+		return config.AlistConfig{}, config.TaskConfig{}, nil, nil, fmt.Errorf("%w: %q", ErrTaskRunning, taskID)
 	}
 	now := time.Now()
 	st.Running = true
@@ -225,7 +259,30 @@ func (a *App) RunTask(ctx context.Context, taskID string) (stats *strm.Stats, er
 	st.Stats = nil
 	a.statusMu.Unlock()
 
-	log := a.log.With("task", taskID)
+	a.wg.Add(1)
+	return a.cfg.Alist, *t, a.runner, st, nil
+}
+
+// saveBaselineIfCurrent 在持读锁下校验当前配置仍启用 only_new 且指纹未漂移后再落盘基线，
+// 防止热加载删除或关闭 only_new 期间由在途任务把已作废的基线重新写回磁盘。
+func (a *App) saveBaselineIfCurrent(taskID string, key uint64, entries []string) error {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	cur := a.cfg.Task(taskID)
+	if cur == nil || !cur.OnlyNew || baselineKey(a.cfg.Alist, *cur) != key {
+		return nil
+	}
+	return a.baselines.Save(taskID, key, entries)
+}
+
+func (a *App) executeTask(ctx context.Context, alistCfg config.AlistConfig, task config.TaskConfig, runner *strm.Runner, st *TaskStatus) (stats *strm.Stats, err error) {
+	defer a.wg.Done()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopCancel := context.AfterFunc(a.ctx, cancel)
+	defer stopCancel()
+
+	log := a.log.With("task", task.ID)
 	defer func() {
 		a.statusMu.Lock()
 		end := time.Now()
@@ -250,32 +307,61 @@ func (a *App) RunTask(ctx context.Context, taskID string) (stats *strm.Stats, er
 	var baseline []string
 	var key uint64
 	if task.OnlyNew {
-		key = baselineKey(cfg.Alist, task)
-		if old, ok := a.baselines.Load(taskID, key); ok {
+		key = baselineKey(alistCfg, task)
+		if old, ok := a.baselines.Load(task.ID, key); ok {
 			baseline = old
 		} else {
-			entries, videos, err := runner.Snapshot(ctx, task)
+			entries, videos, err := runner.Snapshot(runCtx, task)
 			if err != nil {
 				return nil, fmt.Errorf("建立基线快照失败: %w", err)
 			}
-			a.baselines.Save(taskID, key, entries)
+			if err := a.saveBaselineIfCurrent(task.ID, key, entries); err != nil {
+				return nil, fmt.Errorf("保存基线快照失败: %w", err)
+			}
 			log.Info("已建立基线快照，后续仅处理新增/变化的文件", "files", len(entries), "videos", videos)
 			return &strm.Stats{Scanned: videos}, nil
 		}
 	}
 	log.Info("任务开始", "source", task.SourceDir, "target", task.TargetDir, "mode", task.Mode)
-	stats, entries, err := runner.Run(ctx, task, baseline, log)
+	stats, entries, err := runner.Run(runCtx, task, baseline, log)
 	if err != nil {
 		return stats, err
 	}
 	if task.OnlyNew {
 		if stats.Failed > 0 {
 			log.Warn("任务存在失败项，基线暂不更新，失败文件将在下次运行时重试", "failed", stats.Failed)
-		} else {
-			a.baselines.Save(taskID, key, entries)
+		} else if err := a.saveBaselineIfCurrent(task.ID, key, entries); err != nil {
+			return stats, fmt.Errorf("更新基线快照失败: %w", err)
 		}
 	}
 	return stats, nil
+}
+
+// StartTask 同步占位并异步启动一次全量任务，供 HTTP 手动触发使用。
+func (a *App) StartTask(taskID string) error {
+	alistCfg, task, runner, st, err := a.prepareTask(taskID)
+	if err != nil {
+		return err
+	}
+	go func() {
+		if _, err := a.executeTask(a.ctx, alistCfg, task, runner, st); err != nil {
+			a.log.Warn("手动触发任务结束", "task", taskID, "err", err)
+		}
+	}()
+	return nil
+}
+
+// RunTask 同步执行一次全量任务；同一任务并发执行会被拒绝。
+// only_new 任务无有效基线快照时，本次仅建立基线，不生成任何文件。
+func (a *App) RunTask(ctx context.Context, taskID string) (*strm.Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	alistCfg, task, runner, st, err := a.prepareTask(taskID)
+	if err != nil {
+		return nil, err
+	}
+	return a.executeTask(ctx, alistCfg, task, runner, st)
 }
 
 // Statuses 返回全部任务状态。
@@ -296,7 +382,17 @@ func TestAlist(ctx context.Context, baseURL, token, userAgent string) error {
 	return err
 }
 
-// Close 停止调度器。
+// Close 停止调度器，取消并等待全部在途任务收敛退出。
 func (a *App) Close() {
-	a.sched.Stop()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
+	a.mu.Unlock()
+
+	a.cancel()
+	<-a.sched.Stop().Done()
+	a.wg.Wait()
 }

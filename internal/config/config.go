@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -155,14 +157,38 @@ func normalizeExts(exts []string) []string {
 	return out
 }
 
+// NormalizeBaseURL 清理首尾空白与末尾斜杠；非空且未带协议时默认补 https://。
+func NormalizeBaseURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	return strings.TrimRight(u, "/")
+}
+
+func isRootDir(p string) bool {
+	clean := filepath.Clean(p)
+	return filepath.Dir(clean) == clean
+}
+
 // pathOverlap 判断两个目录是否相同或互为祖先（用于 sync_delete 的 target_dir 冲突检测）。
 func pathOverlap(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
 	if a == b {
 		return true
 	}
-	sep := string(filepath.Separator)
-	return strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
+	return isAncestorDir(a, b) || isAncestorDir(b, a)
+}
+
+func isAncestorDir(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // Validate 校验配置，返回第一个错误。
@@ -173,6 +199,9 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Alist.BaseURL) == "" {
 		return fmt.Errorf("alist.base_url 不能为空")
 	}
+	if u, err := url.Parse(NormalizeBaseURL(c.Alist.BaseURL)); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("alist.base_url 非法 %q: 必须为有效的 http(s) 地址", c.Alist.BaseURL)
+	}
 	if strings.TrimSpace(c.Alist.Token) == "" {
 		return fmt.Errorf("alist.token 不能为空（仅支持令牌认证）")
 	}
@@ -180,6 +209,9 @@ func (c *Config) Validate() error {
 	for i, t := range c.Tasks {
 		if strings.TrimSpace(t.ID) == "" {
 			return fmt.Errorf("tasks[%d]: id 不能为空", i)
+		}
+		if t.ID != strings.TrimSpace(t.ID) || t.ID == "." || t.ID == ".." || strings.ContainsAny(t.ID, "/\\") {
+			return fmt.Errorf("tasks[%d]: id %q 不能包含空白或路径分隔符", i, t.ID)
 		}
 		if seen[t.ID] {
 			return fmt.Errorf("tasks[%d]: id %q 重复", i, t.ID)
@@ -193,6 +225,9 @@ func (c *Config) Validate() error {
 		}
 		if !filepath.IsAbs(t.TargetDir) {
 			return fmt.Errorf("task %q: target_dir %q 必须为绝对路径", t.ID, t.TargetDir)
+		}
+		if isRootDir(t.TargetDir) {
+			return fmt.Errorf("task %q: target_dir 不能为文件系统根目录 %q", t.ID, t.TargetDir)
 		}
 		mode := t.Mode
 		if mode == "" {
@@ -246,6 +281,7 @@ func (c *Config) Normalize() {
 	if c.Server.Listen == "" {
 		c.Server.Listen = ":8080"
 	}
+	c.Alist.BaseURL = NormalizeBaseURL(c.Alist.BaseURL)
 	if c.Alist.UserAgent == "" {
 		c.Alist.UserAgent = DefaultUserAgent
 	}
@@ -256,6 +292,14 @@ func (c *Config) Normalize() {
 		t := &c.Tasks[i]
 		if t.Name == "" {
 			t.Name = t.ID
+		}
+		t.SourceDir = strings.TrimSpace(t.SourceDir)
+		if strings.HasPrefix(t.SourceDir, "/") {
+			t.SourceDir = path.Clean(t.SourceDir)
+		}
+		t.TargetDir = strings.TrimSpace(t.TargetDir)
+		if t.TargetDir != "" {
+			t.TargetDir = filepath.Clean(t.TargetDir)
 		}
 		if t.Mode == "" {
 			t.Mode = ModeAlistURL
@@ -317,6 +361,7 @@ func Save(path string, cfg *Config) error {
 	// 原子写（临时文件 + 改名），避免写盘中途崩溃留下截断配置；配置文件含令牌，仅属主可读写。
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

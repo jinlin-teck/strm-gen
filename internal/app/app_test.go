@@ -481,7 +481,9 @@ func TestBaselineStoreNullEntriesDefensive(t *testing.T) {
 	}
 
 	// Save nil entries 应安全序列化并能正常读回
-	store.Save("nil_task", 54321, nil)
+	if err := store.Save("nil_task", 54321, nil); err != nil {
+		t.Fatalf("Save nil failed: %v", err)
+	}
 	loaded, ok := store.Load("nil_task", 54321)
 	if !ok || loaded == nil {
 		t.Fatalf("Save nil 后 Load 应返回非 nil 切片: ok=%v, loaded=%v", ok, loaded)
@@ -508,5 +510,136 @@ func TestSnapshotStatsScannedVideoCountOnly(t *testing.T) {
 	// 建立基线时，Scanned 应仅统计 2 个视频文件，不包含伴生字幕
 	if stats.Scanned != 2 {
 		t.Fatalf("首次建立基线时 Scanned 应仅为视频文件数 2，实际为 %d", stats.Scanned)
+	}
+}
+
+func TestBaselineSaveErrorPropagatesAndBlocksSuccess(t *testing.T) {
+	a, remote, cfgPath := newTestApp(t, true, "")
+	remote.set("/media", testVideo("old.mkv", 10))
+
+	// 用同名普通文件占住 baselines 目录路径，使 MkdirAll 必定失败。
+	baselinesBlocker := filepath.Join(filepath.Dir(cfgPath), "baselines")
+	if err := os.WriteFile(baselinesBlocker, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.RunTask(context.Background(), "media"); err == nil {
+		t.Fatal("基线保存失败时 RunTask 必须报错，而非伪装成功")
+	}
+	st := a.Statuses()["media"]
+	if st.LastError == "" {
+		t.Fatalf("期望写入 LastError，实际状态: %+v", st)
+	}
+}
+
+func TestInFlightOnlyNewDoesNotResurrectPrunedBaseline(t *testing.T) {
+	for _, scenario := range []string{"关闭only_new", "删除任务"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, remote, cfgPath := newTestApp(t, true, "")
+			remote.set("/media", testVideo("old.mkv", 10))
+			runTestTask(t, a, 0)
+
+			baselinePath := filepath.Join(filepath.Dir(cfgPath), "baselines", "media.json")
+			if _, err := os.Stat(baselinePath); err != nil {
+				t.Fatalf("基线应已存在: %v", err)
+			}
+
+			remote.set("/media", testVideo("old.mkv", 10), testVideo("new.mkv", 20))
+			remote.mu.Lock()
+			entered, release := make(chan struct{}, 1), make(chan struct{})
+			remote.entered, remote.release = entered, release
+			remote.mu.Unlock()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := a.RunTask(context.Background(), "media")
+				done <- err
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatal("任务未进入扫描")
+			}
+
+			updateTestConfig(t, a, func(c *config.Config) {
+				if scenario == "关闭only_new" {
+					c.Tasks[0].OnlyNew = false
+				} else {
+					c.Tasks = nil
+				}
+			})
+			if _, err := os.Stat(baselinePath); !os.IsNotExist(err) {
+				close(release)
+				t.Fatalf("热加载后旧基线应已被清理: %v", err)
+			}
+
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("在途任务执行失败: %v", err)
+			}
+			if _, err := os.Stat(baselinePath); !os.IsNotExist(err) {
+				t.Fatalf("在途任务不应复活已作废的基线文件: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartTaskSyncReservationAndCloseWaits(t *testing.T) {
+	a, remote, _ := newTestApp(t, false, "")
+	remote.set("/media", testVideo("movie.mkv", 10))
+	remote.mu.Lock()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	remote.entered, remote.release = entered, release
+	remote.mu.Unlock()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	if err := a.StartTask("media"); err != nil {
+		t.Fatalf("StartTask 失败: %v", err)
+	}
+	// StartTask 返回前应已置位 Running=true，无 TOCTOU 窗口。
+	if !a.Statuses()["media"].Running {
+		t.Fatal("StartTask 返回后 Running 应立即为 true")
+	}
+	if err := a.StartTask("media"); !errors.Is(err, ErrTaskRunning) {
+		t.Fatalf("并发 StartTask 应返回 ErrTaskRunning，实际: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("任务未开始扫描")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		a.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close 未能在取消在途任务后及时返回")
+	}
+	if st := a.Statuses()["media"]; st.Running {
+		t.Fatalf("Close 返回后任务仍显示运行中: %+v", st)
+	}
+}
+
+func TestBaselineKeyPathAndURLNormalization(t *testing.T) {
+	a1 := config.AlistConfig{BaseURL: "https://alist.example.com/", Token: "tok1"}
+	a2 := config.AlistConfig{BaseURL: "alist.example.com", Token: "tok2"}
+	t1 := config.TaskConfig{ID: "t", SourceDir: "/movies/", TargetDir: "/media/out/", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com/"}
+	t2 := config.TaskConfig{ID: "t", SourceDir: "/movies", TargetDir: "/media/out", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com"}
+
+	if k1, k2 := baselineKey(a1, t1), baselineKey(a2, t2); k1 != k2 {
+		t.Fatalf("等价 BaseURL/SourceDir/TargetDir/PublicURL 应产生相同指纹: %d != %d", k1, k2)
 	}
 }

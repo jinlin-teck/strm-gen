@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"openlist-strm/internal/alist"
@@ -109,5 +110,134 @@ func TestRunSyncDeleteGuards(t *testing.T) {
 				t.Fatalf("应记录列目录失败: %+v", stats)
 			}
 		})
+	}
+}
+
+func TestDownloadOneSanitizesErrorAndVerifiesSizeAndPerms(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("错误不泄露签名", func(t *testing.T) {
+		var cdnSrv *httptest.Server
+		cdnSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		defer cdnSrv.Close()
+
+		alistSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, cdnSrv.URL+"/cdn/file.srt?token=cdn-secret-token", http.StatusFound)
+		}))
+		defer alistSrv.Close()
+
+		runner := New(alist.New(alistSrv.URL, "tok", 0, "test-ua"))
+		task := config.TaskConfig{SourceDir: "/movies", TargetDir: t.TempDir()}
+		_, err := runner.downloadOne(context.Background(), task, "", alist.FsItem{Name: "movie.srt", Size: 10, Sign: "alist-secret-sign"}, "/movies/movie.srt", logger)
+		if err == nil {
+			t.Fatal("expected download error")
+		}
+		if strings.Contains(err.Error(), "alist-secret-sign") || strings.Contains(err.Error(), "cdn-secret-token") {
+			t.Fatalf("error leaked query signature: %v", err)
+		}
+	})
+
+	t.Run("成功下载权限0644与大小不符校验", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("12345"))
+		}))
+		defer srv.Close()
+
+		runner := New(alist.New(srv.URL, "tok", 0, "test-ua"))
+		targetDir := t.TempDir()
+		task := config.TaskConfig{SourceDir: "/movies", TargetDir: targetDir}
+
+		ok, err := runner.downloadOne(context.Background(), task, "", alist.FsItem{Name: "ok.srt", Size: 5, Sign: "sig"}, "/movies/ok.srt", logger)
+		if err != nil || !ok {
+			t.Fatalf("expected successful download, ok=%v err=%v", ok, err)
+		}
+		fi, err := os.Stat(filepath.Join(targetDir, "ok.srt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o644 {
+			t.Fatalf("file mode = %o, want 0644", fi.Mode().Perm())
+		}
+
+		// 大小不符应失败且不保留残留文件
+		ok, err = runner.downloadOne(context.Background(), task, "", alist.FsItem{Name: "bad.srt", Size: 99, Sign: "sig"}, "/movies/bad.srt", logger)
+		if err == nil || ok {
+			t.Fatalf("expected size mismatch error, ok=%v err=%v", ok, err)
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, "bad.srt")); !os.IsNotExist(err) {
+			t.Fatalf("failed download left target file: %v", err)
+		}
+		entries, _ := os.ReadDir(targetDir)
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".tmp") {
+				t.Fatalf("leftover temp file: %s", e.Name())
+			}
+		}
+	})
+}
+
+func TestRunConcurrencyZeroSameStemAndBadNames(t *testing.T) {
+	listCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var data any
+		switch req.URL.Path {
+		case "/api/me":
+			data = map[string]any{"base_path": ""}
+		case "/api/fs/list":
+			listCalls++
+			if listCalls > 5 {
+				t.Error("unexpected extra list call (possible DFS loop)")
+				http.Error(w, "loop", http.StatusInternalServerError)
+				return
+			}
+			data = map[string]any{
+				"content": []alist.FsItem{
+					{Name: "..", IsDir: true},
+					{Name: ".", IsDir: true},
+					{Name: "", IsDir: true},
+					{Name: "bad/dir", IsDir: true},
+					{Name: "movie.mp4", Size: 100},
+					{Name: "movie.mkv", Size: 200},
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": data})
+	}))
+	defer server.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := New(alist.New(server.URL, "tok", 0, "test-ua"))
+
+	// Concurrency: 0 不应死锁；同名异后缀并发写入不应失败也不应残留 .tmp
+	targetDir := t.TempDir()
+	task := config.TaskConfig{
+		Mode:        config.ModeAlistPath,
+		SourceDir:   "/movies",
+		TargetDir:   targetDir,
+		Concurrency: 0,
+		Overwrite:   true,
+	}
+	stats, _, err := runner.Run(context.Background(), task, nil, logger)
+	if err != nil || stats.Failed != 0 || stats.Created != 2 || stats.Scanned != 2 {
+		t.Fatalf("unexpected run result: stats=%+v err=%v", stats, err)
+	}
+
+	task.Concurrency = 8
+	stats, _, err = runner.Run(context.Background(), task, nil, logger)
+	if err != nil || stats.Failed != 0 || stats.Created != 2 {
+		t.Fatalf("concurrent same-stem failed: stats=%+v err=%v", stats, err)
+	}
+	entries, _ := os.ReadDir(targetDir)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file: %s", e.Name())
+		}
 	}
 }

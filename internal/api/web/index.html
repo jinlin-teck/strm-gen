@@ -254,10 +254,9 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let config = null, tasks = [], editingId = null;
+let config = null, tasks = [], editingId = null, toastTimer = null;
 let currentPage = 1;
 const PAGE_SIZE = 10;
-const REPO_URL = 'https://github.com/jinlin-teck/openlist-strm';
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -273,7 +272,8 @@ function toast(msg, isErr = false) {
   const t = $('toast');
   t.textContent = msg;
   t.className = 'toast show' + (isErr ? ' err' : '');
-  setTimeout(() => t.className = 'toast', 2600);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.className = 'toast', 2600);
 }
 
 function fmtTime(iso) {
@@ -376,11 +376,19 @@ function fillServerForm() {
   $('server-listen').value = config.server?.listen || ':8080';
 }
 
-async function saveConfig(patch) {
-  const next = JSON.parse(JSON.stringify(config));
-  Object.assign(next, patch);
+async function loadConfig() {
+  config = await api('/api/config');
+  fillServerForm();
+}
+
+// 保存前先拉取最新服务端配置做合并，避免多标签页或并发编辑覆盖他人改动，并在保存后回刷规范化结果。
+async function updateConfig(updater) {
+  const latest = await api('/api/config');
+  const next = JSON.parse(JSON.stringify(latest));
+  if (updater(next) === false) return false;
   await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
-  config = next;
+  await loadConfig();
+  return true;
 }
 
 async function refresh() {
@@ -406,14 +414,14 @@ $('btn-test').onclick = async () => {
 
 $('btn-save-server').onclick = async () => {
   try {
-    await saveConfig({
-      server: { listen: $('server-listen').value.trim() || ':8080' },
-      alist: {
+    await updateConfig(next => {
+      next.server = { listen: $('server-listen').value.trim() || ':8080' };
+      next.alist = {
         base_url: $('alist-url').value.trim(),
         token: $('alist-token').value.trim(),
         user_agent: $('alist-ua').value.trim(),
         wait_time: parseInt($('alist-wait').value) || 0,
-      },
+      };
     });
     toast('配置已保存并热加载');
   } catch (e) { toast(e.message, true); }
@@ -426,8 +434,9 @@ $('modal-mask').onclick = e => { if (e.target === $('modal-mask')) $('modal-mask
 let copySrc = null;
 function openCopyDialog(src) {
   copySrc = src;
+  const existing = config?.tasks || tasks;
   let newId = `${src.id}-copy`, n = 2;
-  while (config.tasks.some(t => t.id === newId)) newId = `${src.id}-copy-${n++}`;
+  while (existing.some(t => t.id === newId)) newId = `${src.id}-copy-${n++}`;
   $('copy-id').value = newId;
   // 上次复制成功后按钮仍处禁用态，打开弹窗时复位
   $('btn-copy-confirm').disabled = false;
@@ -441,22 +450,33 @@ $('btn-copy-confirm').onclick = async () => {
   const btn = $('btn-copy-confirm');
   const newId = $('copy-id').value.trim();
   if (!newId) { toast('任务 ID 不能为空', true); return; }
-  if (config.tasks.some(t => t.id === newId)) { toast('任务 ID 已存在', true); return; }
-  const dup = JSON.parse(JSON.stringify(copySrc));
-  dup.id = newId;
-  dup.name = `${copySrc.name || copySrc.id} 副本`;
-  // 副本默认禁用，并清空定时/同步删除，避免与原任务冲突
-  // （副本启用时若 target_dir 仍与开启 sync_delete 的任务重叠，会被后端 Validate 拒绝）
-  dup.enabled = false;
-  dup.sync_delete = false;
-  dup.cron = '';
   btn.disabled = true;
   try {
-    await saveConfig({ tasks: [...config.tasks, dup] });
+    let createdTask = null;
+    await updateConfig(next => {
+      const list = next.tasks || [];
+      if (list.some(t => t.id === newId)) {
+        throw new Error('任务 ID 已存在');
+      }
+      const srcTask = list.find(t => t.id === copySrc.id);
+      if (!srcTask) {
+        throw new Error('原任务已不存在，请刷新后重试');
+      }
+      const dup = JSON.parse(JSON.stringify(srcTask));
+      dup.id = newId;
+      dup.name = `${srcTask.name || srcTask.id} 副本`;
+      // 副本默认禁用，并清空定时/同步删除，避免与原任务冲突
+      // （副本启用时若 target_dir 仍与开启 sync_delete 的任务重叠，会被后端 Validate 拒绝）
+      dup.enabled = false;
+      dup.sync_delete = false;
+      dup.cron = '';
+      next.tasks = [...list, dup];
+      createdTask = dup;
+    });
     $('copy-mask').classList.remove('show');
     toast('任务已复制');
-    refresh();
-    openTaskModal(dup);
+    refresh().catch(() => {});
+    if (createdTask) openTaskModal(createdTask);
   } catch (err) { toast(err.message, true); btn.disabled = false; }
 };
 $('t-mode').onchange = () => {
@@ -501,6 +521,7 @@ function openTaskModal(task) {
 }
 
 $('btn-save-task').onclick = async () => {
+  const mode = $('t-mode').value;
   const task = {
     id: $('t-id').value.trim(),
     name: $('t-name').value.trim(),
@@ -508,12 +529,12 @@ $('btn-save-task').onclick = async () => {
     cron: $('t-cron').value.trim(),
     source_dir: $('t-source').value.trim(),
     target_dir: $('t-target').value.trim(),
-    mode: $('t-mode').value,
-    public_url: $('t-public-url').value.trim(),
-    url_prefix: $('t-prefix').value.trim(),
-    prefix_to: $('t-prefix-to').value.trim(),
-    url_encode: $('t-url-encode').checked,
-    with_sign: $('t-with-sign').checked,
+    mode,
+    public_url: mode === 'alist_url' ? $('t-public-url').value.trim() : '',
+    url_prefix: mode === 'path_replace' ? $('t-prefix').value.trim() : '',
+    prefix_to: mode === 'path_replace' ? $('t-prefix-to').value.trim() : '',
+    url_encode: mode === 'path_replace' ? $('t-url-encode').checked : true,
+    with_sign: mode === 'path_replace' ? $('t-with-sign').checked : false,
     overwrite: $('t-overwrite').checked,
     sync_delete: $('t-sync').checked,
     only_new: $('t-only-new').checked,
@@ -531,20 +552,24 @@ $('btn-save-task').onclick = async () => {
   if (!task.id || !task.source_dir || !task.target_dir) {
     toast('任务 ID、源目录、输出目录为必填项', true); return;
   }
-  let list;
-  if (editingId === null) {
-    if (config.tasks.some(t => t.id === task.id)) {
-      toast('任务 ID 已存在', true); return;
-    }
-    list = [...config.tasks, task];
-  } else {
-    list = config.tasks.map(t => t.id === editingId ? task : t);
-  }
   try {
-    await saveConfig({ tasks: list });
+    await updateConfig(next => {
+      const list = next.tasks || [];
+      if (editingId === null) {
+        if (list.some(t => t.id === task.id)) {
+          throw new Error('任务 ID 已存在');
+        }
+        next.tasks = [...list, task];
+      } else {
+        if (!list.some(t => t.id === editingId)) {
+          throw new Error('任务已被删除，无法保存');
+        }
+        next.tasks = list.map(t => t.id === editingId ? task : t);
+      }
+    });
     $('modal-mask').classList.remove('show');
     toast('任务已保存');
-    refresh();
+    refresh().catch(() => {});
   } catch (e) { toast(e.message, true); }
 };
 
@@ -557,29 +582,39 @@ $('task-list').onclick = async e => {
     try {
       await api(`/api/tasks/${encodeURIComponent(run)}/run`, { method: 'POST' });
       toast('任务已触发');
-      setTimeout(refresh, 500);
+      await refresh().catch(() => {});
     } catch (err) { toast(err.message, true); btn.disabled = false; }
   } else if (toggle) {
     btn.disabled = true;
-    const list = config.tasks.map(t => t.id === toggle ? { ...t, enabled: t.enabled === false } : t);
     try {
-      await saveConfig({ tasks: list });
-      toast(list.find(t => t.id === toggle).enabled ? '任务已启用' : '任务已禁用');
-      refresh();
+      let enabledAfter = false;
+      await updateConfig(next => {
+        const list = next.tasks || [];
+        const target = list.find(t => t.id === toggle);
+        if (!target) throw new Error('任务不存在');
+        enabledAfter = target.enabled === false;
+        next.tasks = list.map(t => t.id === toggle ? { ...t, enabled: enabledAfter } : t);
+      });
+      toast(enabledAfter ? '任务已启用' : '任务已禁用');
+      refresh().catch(() => {});
     } catch (err) { toast(err.message, true); btn.disabled = false; }
   } else if (copy) {
-    const src = config.tasks.find(t => t.id === copy);
+    const src = (config?.tasks || tasks).find(t => t.id === copy);
     if (!src) { toast('未找到原任务', true); return; }
     openCopyDialog(src);
   } else if (edit) {
-    openTaskModal(tasks.find(t => t.id === edit));
+    const t = (config?.tasks || []).find(t => t.id === edit) || tasks.find(t => t.id === edit);
+    openTaskModal(t);
   } else if (del) {
     if (!confirm(`确定删除任务「${del}」？（不会删除已生成的 strm 文件）`)) return;
+    btn.disabled = true;
     try {
-      await saveConfig({ tasks: config.tasks.filter(t => t.id !== del) });
+      await updateConfig(next => {
+        next.tasks = (next.tasks || []).filter(t => t.id !== del);
+      });
       toast('已删除');
-      refresh();
-    } catch (err) { toast(err.message, true); }
+      refresh().catch(() => {});
+    } catch (err) { toast(err.message, true); btn.disabled = false; }
   }
 };
 
@@ -593,8 +628,7 @@ $('task-list').onclick = async e => {
     $('version').textContent = 'dev';
   }
   try {
-    config = await api('/api/config');
-    fillServerForm();
+    await loadConfig();
     await refresh();
   } catch (e) {
     toast('加载失败: ' + e.message, true);

@@ -110,3 +110,32 @@ func TestLocalStrmPath(t *testing.T) {
 		t.Errorf("expected path traversal error, got nil")
 	}
 }
+
+func TestInvalidRemoteName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"", true},
+		{".", true},
+		{"..", true},
+		{"a/b", true},
+		{`a\b`, true},
+		{"..foo", false},
+		{"movie.mp4", false},
+	}
+	for _, tc := range tests {
+		if got := invalidRemoteName(tc.name); got != tc.want {
+			t.Errorf("invalidRemoteName(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSyncDeleteRefusesRootAndDot(t *testing.T) {
+	log := slog.Default()
+	for _, bad := range []string{"/", ".", ""} {
+		if _, _, err := syncDelete(bad, map[string]bool{}, log); err == nil {
+			t.Errorf("syncDelete(%q) should refuse dangerous target dir", bad)
+		}
+	}
+}

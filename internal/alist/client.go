@@ -26,9 +26,10 @@ type Client struct {
 	lastReq time.Time
 }
 
-// New 创建客户端。baseURL 未写协议时默认补 https://。
+// New 创建客户端。清理首尾空白与末尾斜杠；非空且未写协议时默认补 https://。
 func New(baseURL, token string, waitMs int, userAgent string) *Client {
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL != "" && !strings.Contains(baseURL, "://") {
 		baseURL = "https://" + baseURL
 	}
 	return &Client{
@@ -84,8 +85,11 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 }
 
 // doOnce 执行单次请求；retryable 表示失败是否值得重试
-// （网络错误、HTTP 429/5xx、业务 code>=500；认证类 4xx 不重试）。
+// （网络错误、HTTP 429/5xx、业务 code 429/>=500；认证类 4xx 不重试）。
 func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, out any) (retryable bool, err error) {
+	if c.baseURL == "" {
+		return false, fmt.Errorf("alist base_url 不能为空")
+	}
 	if err := c.throttle(ctx); err != nil {
 		return false, err
 	}
@@ -121,7 +125,10 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, o
 	// 多读 1 字节用于区分「恰好 32MB」与「超限被截断」。
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20+1))
 	if err != nil {
-		return false, err
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return true, err
 	}
 	if len(raw) > 32<<20 {
 		return false, fmt.Errorf("%s %s: 响应超过 32MB 上限", method, path)
@@ -131,7 +138,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, o
 		return false, fmt.Errorf("%s %s: 响应解析失败(HTTP %d): %s", method, path, resp.StatusCode, truncate(raw, 200))
 	}
 	if env.Code != 200 {
-		return env.Code >= 500, fmt.Errorf("%s %s: %s (code %d)", method, path, env.Message, env.Code)
+		return env.Code == http.StatusTooManyRequests || env.Code >= 500, fmt.Errorf("%s %s: %s (code %d)", method, path, env.Message, env.Code)
 	}
 	if out != nil && len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, out); err != nil {
@@ -171,11 +178,7 @@ func (c *Client) throttle(ctx context.Context) error {
 		// 若已有更晚的预约，lastReq 已不等于 next，说明本预约不再是队尾，不能回退。
 		c.mu.Lock()
 		if c.lastReq.Equal(next) {
-			if prev := next.Add(-c.wait); prev.After(time.Now()) {
-				c.lastReq = prev
-			} else {
-				c.lastReq = time.Time{}
-			}
+			c.lastReq = next.Add(-c.wait)
 		}
 		c.mu.Unlock()
 		return ctx.Err()
@@ -193,11 +196,10 @@ func truncate(b []byte, n int) string {
 
 // FsItem 是 /api/fs/list 返回的单个对象。
 type FsItem struct {
-	Name     string `json:"name"`
-	Size     int64  `json:"size"`
-	IsDir    bool   `json:"is_dir"`
-	Modified string `json:"modified"`
-	Sign     string `json:"sign"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	IsDir bool   `json:"is_dir"`
+	Sign  string `json:"sign"`
 }
 
 type fsListReq struct {
@@ -210,7 +212,6 @@ type fsListReq struct {
 
 type fsListData struct {
 	Content []FsItem `json:"content"`
-	Total   int      `json:"total"`
 }
 
 // List 列出目录全部内容（per_page=0 表示不分页）。
