@@ -1,643 +1,617 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>OpenList STRM</title>
-<link rel="icon" type="image/png" href="/favicon.png">
-<style>
-  :root {
-    --bg: #f4f6f9; --card: #ffffff; --text: #1f2937; --muted: #6b7280;
-    --border: #e5e7eb; --accent: #2563eb; --accent-hover: #1d4ed8;
-    --green: #16a34a; --red: #dc2626; --amber: #d97706;
-    --radius: 10px;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-         background: var(--bg); color: var(--text); line-height: 1.5; }
-  .container { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
-
-  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 24px; }
-  header h1 { font-size: 22px; font-weight: 700; }
-  header .sub { color: var(--muted); font-size: 13px; }
-
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
-          padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
-  .card h2 { font-size: 15px; font-weight: 600; margin-bottom: 14px; }
-
-  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 16px; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .field.full { grid-column: 1 / -1; }
-  .field label { font-size: 12px; color: var(--muted); }
-  .field input, .field select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
-                                font-size: 14px; font-family: inherit; background: #fff; width: 100%; }
-  .field input:focus, .field select:focus { outline: 2px solid rgba(37,99,235,.25); border-color: var(--accent); }
-  .field input[type=checkbox] { width: auto; }
-  .field .hint { font-size: 11px; color: var(--muted); }
-  .check-row { display: flex; align-items: center; gap: 8px; font-size: 14px; padding-top: 20px; }
-
-  .btn { padding: 8px 16px; border: none; border-radius: 6px; font-size: 14px; cursor: pointer;
-         background: var(--accent); color: #fff; transition: background .15s; }
-  .btn:hover { background: var(--accent-hover); }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
-  .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
-  .btn.ghost:hover { background: rgba(37,99,235,.06); }
-  .btn.danger { background: transparent; color: var(--red); border: 1px solid var(--red); }
-  .btn.danger:hover { background: rgba(220,38,38,.06); }
-  .btn.sm { padding: 5px 12px; font-size: 13px; }
-  .actions { display: flex; gap: 10px; margin-top: 16px; align-items: center; }
-
-  .task { border: 1px solid var(--border); border-radius: var(--radius); padding: 16px;
-          margin-bottom: 12px; background: var(--card); }
-  .task-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .task-head .name { font-weight: 600; font-size: 15px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 99px; background: #eef2ff; color: var(--accent); }
-  .badge.gray { background: #f3f4f6; color: var(--muted); }
-  .badge.green { background: #dcfce7; color: var(--green); }
-  .badge.red { background: #fee2e2; color: var(--red); }
-  .badge.amber { background: #fef3c7; color: var(--amber); }
-  .task-body { margin-top: 10px; font-size: 13px; color: var(--muted); display: grid; gap: 4px; }
-  .task-body code { background: #f3f4f6; padding: 1px 6px; border-radius: 4px; font-size: 12px;
-                    word-break: break-all; }
-  .task-foot { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .status-line { font-size: 12px; margin-right: auto; }
-  .status-line.err { color: var(--red); }
-  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(37,99,235,.3);
-             border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite;
-             vertical-align: -2px; margin-right: 6px; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-
-  .pager { display: flex; justify-content: center; align-items: center; gap: 12px; margin-top: 16px;
-           font-size: 13px; color: var(--muted); }
-  .task-summary { font-size: 13px; color: var(--muted); text-align: right; margin-bottom: 8px; }
-
-  .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none;
-                align-items: flex-start; justify-content: center; padding: 40px 16px; z-index: 50; overflow-y: auto; }
-  .modal-mask.show { display: flex; }
-  .modal { background: #fff; border-radius: 12px; padding: 24px; width: 100%; max-width: 640px; }
-  .modal h3 { font-size: 16px; margin-bottom: 16px; }
-
-  .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
-           background: #111827; color: #fff; padding: 10px 20px; border-radius: 8px;
-           font-size: 14px; opacity: 0; transition: opacity .25s; pointer-events: none; z-index: 99; }
-  .toast.show { opacity: .95; }
-  .toast.err { background: var(--red); }
-  .empty { color: var(--muted); font-size: 14px; text-align: center; padding: 24px 0; }
-
-  footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 32px; }
-  footer a { color: var(--accent); text-decoration: none; }
-  footer a:hover { text-decoration: underline; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>strm-gen · 多数据源 STRM 控制台</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<div class="container">
-  <header>
-    <h1>OpenList STRM</h1>
-    <span class="sub">从 OpenList/Alist 生成 .strm 文件</span>
-  </header>
-
-  <div class="card">
-    <h2>OpenList 连接</h2>
-    <div class="form-grid">
-      <div class="field full">
-        <label>服务器地址</label>
-        <input id="alist-url" placeholder="https://alist.example.com">
-      </div>
-      <div class="field full">
-        <label>API 令牌（Token）</label>
-        <input id="alist-token" type="password" placeholder="openlist-xxx" autocomplete="off">
-      </div>
-      <div class="field full">
-        <label>User-Agent</label>
-        <input id="alist-ua" placeholder="留空使用默认浏览器 UA">
-        <span class="hint">115 等网盘会按 UA 校验下载签名，Go 默认 UA 会被拒绝，请保持浏览器 UA</span>
-      </div>
-      <div class="field">
-        <label>请求间隔（毫秒）</label>
-        <input id="alist-wait" type="number" min="0" placeholder="0">
-        <span class="hint">0 表示不限速</span>
-      </div>
-      <div class="field">
-        <label>Web 监听地址</label>
-        <input id="server-listen" placeholder=":8080">
-        <span class="hint">修改后需重启服务生效</span>
-      </div>
-    </div>
-    <div class="actions">
-      <button class="btn ghost" id="btn-test">测试连接</button>
-      <button class="btn" id="btn-save-server">保存</button>
-      <span id="test-result" style="font-size:13px"></span>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2 style="display:flex;align-items:center;justify-content:space-between">
-      任务列表
-      <button class="btn sm" id="btn-new-task">+ 新建任务</button>
-    </h2>
-    <div id="task-summary" class="task-summary"></div>
-    <div id="task-list"><div class="empty">加载中…</div></div>
-    <div id="task-pager" class="pager" style="display:none"></div>
-  </div>
-
-  <footer>
-    <div>openlist-strm <span id="version">—</span> · <a href="https://github.com/jinlin-teck/openlist-strm" target="_blank" rel="noopener">GitHub</a></div>
-  </footer>
-</div>
-
-<div class="modal-mask" id="modal-mask">
-  <div class="modal">
-    <h3 id="modal-title">新建任务</h3>
-    <div class="form-grid">
-      <div class="field">
-        <label>任务 ID *</label>
-        <input id="t-id" placeholder="movie">
-        <span class="hint">唯一标识，保存后不可改</span>
-      </div>
-      <div class="field">
-        <label>任务名称</label>
-        <input id="t-name" placeholder="电影">
-      </div>
-      <div class="field full">
-        <label>Cron 表达式（6 段：秒 分 时 日 月 星期）</label>
-        <input id="t-cron" placeholder="0 0 3 * * * （留空表示仅手动触发）">
-      </div>
-      <div class="field full">
-        <label>OpenList 源目录 *</label>
-        <input id="t-source" placeholder="/nas/movies">
-      </div>
-      <div class="field full">
-        <label>本地输出目录 *</label>
-        <input id="t-target" placeholder="/media/movies">
-      </div>
-      <div class="field">
-        <label>STRM 内容模式</label>
-        <select id="t-mode">
-          <option value="alist_url">alist_url — OpenList 下载地址（完整 URL）</option>
-          <option value="alist_path">alist_path — OpenList 内部路径（挂载后播放）</option>
-          <option value="path_replace">path_replace — 替换 URL 前缀（最灵活）</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>并发数</label>
-        <input id="t-concurrency" type="number" min="1" placeholder="50">
-      </div>
-      <div class="field full" id="public-url-field" style="display:none">
-        <label>公网地址（public_url，可留空）</label>
-        <input id="t-public-url" placeholder="https://alist-public.example.com">
-        <span class="hint">alist_url 模式专用：用内网地址取链后把域名替换为该公网地址，签名（?sign=）仍然有效；留空则直链使用上方 OpenList 地址</span>
-      </div>
-      <div class="field full" id="prefix-field" style="display:none">
-        <label>前缀替换（path_replace 模式必填「替换自」）</label>
-        <div style="display:flex;gap:8px;align-items:center">
-          <input id="t-prefix" placeholder="替换自：https://alist.example.com/d/nas" style="flex:1">
-          <span style="color:var(--muted)">→</span>
-          <input id="t-prefix-to" placeholder="替换为：/mnt/nas（留空即去除前缀）" style="flex:1">
+  <!-- 引导初始化 / 登录页面 -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 7V5a2 2 0 0 1 2-2h5l2 2h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/>
+            <polygon points="10 10 16 13.5 10 17 10 10" fill="currentColor" stroke="none"/>
+          </svg>
         </div>
-        <span class="hint">可替换为挂载路径、另一个 OpenList 域名前缀，或留空仅去除前缀，实现本地挂载/多网盘路径转换</span>
-        <label class="check-row" style="padding-top:8px"><input type="checkbox" id="t-url-encode" checked> URL 编码路径（生成网盘挂载路径时保持勾选；生成本地明文路径时取消勾选）</label>
-        <label class="check-row"><input type="checkbox" id="t-with-sign"> 附加签名（?sign=）——替换后仍是 http/https URL 时勾选；替换为本地/挂载路径时勿勾选（会导致路径不存在）</label>
-      </div>
-      <div class="field full">
-        <label>视频后缀（逗号分隔，留空用默认）</label>
-        <input id="t-exts" placeholder=".mp4, .mkv, .ts">
-      </div>
-      <label class="check-row"><input type="checkbox" id="t-enabled" checked> 启用任务（禁用后定时/手动均不会运行）</label>
-      <label class="check-row"><input type="checkbox" id="t-overwrite"> 覆盖已存在的 strm / 伴生文件</label>
-      <label class="check-row"><input type="checkbox" id="t-sync"> 同步删除远端已不存在的本地 strm</label>
-      <label class="check-row"><input type="checkbox" id="t-only-new"> 仅处理新增文件（首次运行仅建立基线，之后只生成新增/变化文件的 strm）</label>
-
-      <div class="field full" style="border-top:1px solid var(--border);padding-top:12px">
-        <label class="check-row" style="padding-top:0"><input type="checkbox" id="t-dl-enable"> 下载伴生文件</label>
-      </div>
-      <div class="field full" id="dl-field" style="display:none">
-        <div style="display:flex;gap:18px;flex-wrap:wrap">
-          <label class="check-row" style="padding-top:0"><input type="checkbox" id="t-dl-subtitle"> 字幕</label>
-          <label class="check-row" style="padding-top:0"><input type="checkbox" id="t-dl-image"> 图片</label>
-          <label class="check-row" style="padding-top:0"><input type="checkbox" id="t-dl-nfo"> NFO</label>
+        <div>
+          <h1 id="auth-title">strm-gen</h1>
+          <p id="auth-subtitle" class="muted">多数据源媒体 STRM 生成台</p>
         </div>
-        <div class="form-grid" style="margin-top:10px">
-          <div class="field">
-            <label>其他后缀（逗号分隔）</label>
-            <input id="t-dl-other" placeholder=".zip, .md">
-          </div>
-          <div class="field">
-            <label>下载并发数</label>
-            <input id="t-dl-concurrency" type="number" min="1" placeholder="5">
+        <button type="button" class="icon-btn theme-toggle-btn" id="btn-theme-auth" title="切换主题" aria-label="切换主题"></button>
+      </div>
+
+      <div id="auth-alert" class="alert hidden" role="alert"></div>
+
+      <!-- 首次初始化管理员表单 -->
+      <form id="setup-form" class="auth-form hidden">
+        <div class="field">
+          <label for="setup-token">初始化令牌</label>
+          <input id="setup-token" type="password" autocomplete="off" required>
+        </div>
+        <div class="field">
+          <label for="setup-username">管理员用户名</label>
+          <input id="setup-username" autocomplete="username" placeholder="admin" value="admin">
+        </div>
+        <div class="field">
+          <label for="setup-password">设置登录密码（至少 6 位）</label>
+          <div class="input-with-action">
+            <input id="setup-password" type="password" autocomplete="new-password" placeholder="请输入至少 6 位密码" required>
+            <button type="button" class="toggle-vis" data-target="setup-password" aria-label="显示或隐藏密码">显示</button>
           </div>
         </div>
+        <div class="field">
+          <label for="setup-password-confirm">确认登录密码</label>
+          <input id="setup-password-confirm" type="password" autocomplete="new-password" placeholder="再次输入密码" required>
+        </div>
+        <button type="submit" class="btn primary full-width" id="btn-setup-submit">创建管理员并进入</button>
+        <button type="button" class="btn ghost full-width hidden" id="btn-setup-skip">暂不开启认证（仅内网免登录）</button>
+      </form>
+
+      <!-- 常规登录表单 -->
+      <form id="login-form" class="auth-form hidden">
+        <div class="field">
+          <label for="login-username">用户名</label>
+          <input id="login-username" autocomplete="username" placeholder="admin" required>
+        </div>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <div class="input-with-action">
+            <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+            <button type="button" class="toggle-vis" data-target="login-password" aria-label="显示或隐藏密码">显示</button>
+          </div>
+        </div>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="login-remember" checked>
+          <span>保持登录状态</span>
+        </label>
+        <button type="submit" class="btn primary full-width" id="btn-login-submit">登录控制台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主控制台 -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 7V5a2 2 0 0 1 2-2h5l2 2h5a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7z"/>
+              <polygon points="10 10 16 13.5 10 17 10 10" fill="currentColor" stroke="none"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">strm-gen</span>
+            <span class="brand-ver" id="app-version">—</span>
+          </div>
+        </div>
+
+        <nav class="nav-list" aria-label="主导航">
+          <button type="button" class="nav-item active" data-view="tasks">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/></svg>
+            <span>任务管理</span>
+          </button>
+          <button type="button" class="nav-item" data-view="sources">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.13H21a2 2 0 0 1 0 4h-.09c-.63.11-1.14.53-1.51 1.13z"/></svg>
+            <span>数据源连接</span>
+          </button>
+          <button type="button" class="nav-item" data-view="security">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>账号与安全</span>
+          </button>
+        </nav>
       </div>
-    </div>
-    <div class="actions">
-      <button class="btn" id="btn-save-task">保存任务</button>
-      <button class="btn ghost" id="btn-cancel-task">取消</button>
-    </div>
-  </div>
-</div>
 
-<div class="modal-mask" id="copy-mask">
-  <div class="modal" style="max-width:480px">
-    <h3>复制任务</h3>
-    <p style="font-size:14px;color:var(--muted)">副本将默认禁用，并清空定时与同步删除，避免与原任务冲突；保存后请修改输出目录等配置再启用。</p>
-    <div class="field" style="margin-top:12px">
-      <label>新任务 ID *</label>
-      <input id="copy-id" placeholder="movie-copy">
-    </div>
-    <div class="actions">
-      <button class="btn" id="btn-copy-confirm">复制并编辑</button>
-      <button class="btn ghost" id="btn-copy-cancel">取消</button>
-    </div>
-  </div>
-</div>
+      <div class="sidebar-bottom">
+        <div class="sidebar-user" id="sidebar-user-box">
+          <span class="user-dot"></span>
+          <span id="sidebar-username">免认证模式</span>
+        </div>
+        <div class="sidebar-actions">
+          <button type="button" class="btn ghost sm theme-toggle-btn" id="btn-theme-main" title="切换显示主题"></button>
+          <button type="button" class="btn ghost sm hidden" id="btn-logout">退出</button>
+        </div>
+      </div>
+    </aside>
 
-<div class="toast" id="toast"></div>
+    <main class="main-content">
+      <!-- 移动端顶栏 -->
+      <header class="mobile-header">
+        <div class="brand-inline">
+          <strong>strm-gen</strong>
+          <span class="badge gray" id="mobile-version">—</span>
+        </div>
+        <div class="mobile-header-actions">
+          <button type="button" class="btn ghost sm theme-toggle-btn" id="btn-theme-mobile"></button>
+          <button type="button" class="btn ghost sm hidden" id="btn-logout-mobile">退出</button>
+        </div>
+      </header>
+      <div class="mobile-tabs">
+        <button type="button" class="mobile-tab active" data-view="tasks">任务管理</button>
+        <button type="button" class="mobile-tab" data-view="sources">数据源连接</button>
+        <button type="button" class="mobile-tab" data-view="security">账号与安全</button>
+      </div>
 
-<script>
-const $ = id => document.getElementById(id);
-let config = null, tasks = [], editingId = null, toastTimer = null;
-let currentPage = 1;
-const PAGE_SIZE = 10;
+      <!-- 视图 1：任务管理 -->
+      <section id="view-tasks" class="view active">
+        <div class="page-head">
+          <div>
+            <h2>任务管理</h2>
+            <p class="muted">统一编排 OpenList、115 目录树与本地 NFS/SMB 媒体扫描任务</p>
+          </div>
+          <button type="button" class="btn primary" id="btn-new-task">+ 新建任务</button>
+        </div>
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-  return data;
-}
+        <div class="kpi-grid" id="kpi-grid">
+          <div class="kpi-card">
+            <span class="kpi-label">总任务数</span>
+            <strong class="kpi-value" id="kpi-total">0</strong>
+            <span class="kpi-sub" id="kpi-dist">OpenList 0 · 115 树 0 · NAS 0</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">正在执行</span>
+            <strong class="kpi-value" id="kpi-running">0</strong>
+            <span class="kpi-sub">实时任务并发状态</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">启用 / 定时</span>
+            <strong class="kpi-value" id="kpi-enabled">0</strong>
+            <span class="kpi-sub" id="kpi-cron">0 个已配置 Cron</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">最近异常</span>
+            <strong class="kpi-value" id="kpi-failed">0</strong>
+            <span class="kpi-sub">含失败项或错误停止</span>
+          </div>
+        </div>
 
-function toast(msg, isErr = false) {
-  const t = $('toast');
-  t.textContent = msg;
-  t.className = 'toast show' + (isErr ? ' err' : '');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.className = 'toast', 2600);
-}
+        <div class="toolbar">
+          <div class="filter-pills" id="source-filters">
+            <button type="button" class="pill active" data-filter="all">全部</button>
+            <button type="button" class="pill" data-filter="openlist">OpenList</button>
+            <button type="button" class="pill" data-filter="tree_115">115 目录树</button>
+            <button type="button" class="pill" data-filter="local_fs">本地 NAS</button>
+          </div>
+          <div class="search-box">
+            <input id="task-search" type="search" placeholder="搜索任务名称、ID 或目录…">
+          </div>
+        </div>
 
-function fmtTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  return d.toLocaleString('zh-CN', { hour12: false });
-}
+        <div id="task-list" class="task-list"><div class="empty">加载中…</div></div>
+        <div id="task-pager" class="pager hidden"></div>
+      </section>
 
-const MODE_LABEL = {
-  alist_url: 'OpenList 地址', path_replace: '前缀替换',
-  alist_path: 'OpenList 路径',
-};
+      <!-- 视图 2：数据源连接与全局配置 -->
+      <section id="view-sources" class="view hidden">
+        <div class="page-head">
+          <div>
+            <h2>数据源连接</h2>
+            <p class="muted">按需配置全局连接参数；纯本地 NAS 或目录树用户可留空无关数据源</p>
+          </div>
+        </div>
 
-function renderTasks() {
-  const box = $('task-list');
-  const pager = $('task-pager');
-  const summary = $('task-summary');
-  const total = tasks.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  if (currentPage > totalPages) currentPage = totalPages;
-  if (currentPage < 1) currentPage = 1;
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const pageTasks = tasks.slice(start, start + PAGE_SIZE);
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3><span class="dot dot-openlist"></span>OpenList / Alist 连接</h3>
+              <p class="muted">用于 <code>openlist</code> 数据源 API 扫描与直链生成（仅令牌认证）</p>
+            </div>
+            <button type="button" class="btn ghost sm" id="btn-test-alist">测试连接</button>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="alist-url">服务器地址</label>
+              <input id="alist-url" placeholder="https://alist.example.com">
+            </div>
+            <div class="field">
+              <label for="alist-token">API 令牌（Token）</label>
+              <div class="input-with-action">
+                <input id="alist-token" type="password" placeholder="openlist-xxx" autocomplete="off">
+                <button type="button" class="toggle-vis" data-target="alist-token">显示</button>
+              </div>
+            </div>
+            <div class="field full">
+              <label for="alist-ua">User-Agent</label>
+              <input id="alist-ua" placeholder="留空使用默认浏览器 UA">
+              <span class="hint">115 等网盘会按 UA 校验下载签名，请保持浏览器 UA</span>
+            </div>
+            <div class="field">
+              <label for="alist-wait">API 请求间隔（毫秒）</label>
+              <input id="alist-wait" type="number" min="0" placeholder="200">
+            </div>
+          </div>
+          <div id="alist-test-result" class="inline-result hidden"></div>
+        </div>
 
-  summary.textContent = total > 0 ? `共 ${total} 个任务` : '';
-
-  if (!total) {
-    box.innerHTML = '<div class="empty">暂无任务，点击右上角「新建任务」</div>';
-    pager.style.display = 'none';
-    return;
-  }
-
-  box.innerHTML = pageTasks.map(t => {
-    let status = '';
-    if (t.running) {
-      status = '<span class="status-line"><span class="spinner"></span>运行中…</span>';
-    } else if (t.last_error) {
-      status = `<span class="status-line err">上次失败：${esc(t.last_error)}</span>`;
-    } else if (t.last_end) {
-      const s = t.stats || {};
-      status = `<span class="status-line">上次运行 ${fmtTime(t.last_end)} ｜ 扫描 ${s.scanned ?? 0}，新增 ${s.created ?? 0}，跳过 ${s.skipped ?? 0}，删除 ${s.deleted ?? 0}，下载 ${s.downloaded ?? 0}${s.baseline_skipped ? `，基线跳过 ${s.baseline_skipped}` : ''}${s.failed ? `，<span style="color:var(--red)">失败 ${s.failed}</span>` : ''}</span>`;
-    } else {
-      status = '<span class="status-line">尚未运行</span>';
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3><span class="dot dot-tree"></span>CloudDrive2 WebDAV 连接</h3>
+              <p class="muted">用于 <code>tree_115</code> 数据源的 <code>cd2_webdav</code> HTTP 拉流与限速伴生下载</p>
+            </div>
+            <button type="button" class="btn ghost sm" id="btn-test-cd2">测试 WebDAV</button>
+          </div>
+          <div class="form-grid">
+            <div class="field full">
+              <label for="cd2-url">WebDAV 服务基址</label>
+              <input id="cd2-url" placeholder="http://192.168.1.10:19798/dav">
+            </div>
+            <div class="field">
+              <label for="cd2-user">只读用户名（可选）</label>
+              <input id="cd2-user" placeholder="留空表示不带认证头" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="cd2-pass">密码（可选）</label>
+              <div class="input-with-action">
+                <input id="cd2-pass" type="password" placeholder="••••••" autocomplete="off">
+                <button type="button" class="toggle-vis" data-target="cd2-pass">显示</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="cd2-wait">WebDAV 伴生下载间隔（毫秒）</label>
+              <input id="cd2-wait" type="number" min="0" placeholder="150">
+              <span class="hint">节流拉取字幕/NFO，避免触发网盘风控</span>
+            </div>
+          </div>
+          <div id="cd2-test-result" class="inline-result hidden"></div>
+          <details class="helper-details">
+            <summary>如何在 .strm 中隐藏 WebDAV 账号密码？（Nginx 反代注头参考）</summary>
+            <p class="muted">在任务中关闭 <code>embed_auth</code> 并将 <code>public_url</code> 设为内网 Nginx 无密反代地址（例如 <code>http://192.168.1.10:19799/dav</code>），由 Nginx 自动注入 Basic Auth。</p>
+            <pre><code>server {
+    listen 19799;
+    location /dav/ {
+        proxy_pass http://127.0.0.1:19798/dav/;
+        proxy_set_header Authorization "Basic &lt;base64(user:pass)&gt;";
+        proxy_buffering off;
+        proxy_request_buffering off;
     }
-    return `<div class="task">
-      <div class="task-head">
-        <span class="name">${esc(t.name || t.id)}</span>
-        <span class="badge gray">${esc(t.id)}</span>
-        ${t.enabled === false ? '<span class="badge red">已禁用</span>' : ''}
-        <span class="badge">${esc(MODE_LABEL[t.mode] || t.mode)}</span>
-        ${t.cron ? `<span class="badge amber" title="cron">⏱ ${esc(t.cron)}</span>` : ''}
-        ${!t.cron ? '<span class="badge gray">仅手动</span>' : ''}
-        ${t.overwrite ? '<span class="badge gray">覆盖</span>' : ''}
-        ${t.sync_delete ? '<span class="badge gray">同步删除</span>' : ''}
-        ${t.only_new ? '<span class="badge gray">仅新增</span>' : ''}
-        ${t.download?.enable ? '<span class="badge gray">下载伴生</span>' : ''}
+}</code></pre>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>服务监听</h3>
+              <p class="muted">HTTP 与 WebUI 绑定地址（修改后需重启服务进程生效）</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="server-listen">监听地址</label>
+              <input id="server-listen" placeholder=":8080">
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn primary" id="btn-save-global">保存全局配置并热加载</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 视图 3：账号与安全 -->
+      <section id="view-security" class="view hidden">
+        <div class="page-head">
+          <div>
+            <h2>账号与安全</h2>
+            <p class="muted">管理 WebUI 登录认证、会话有效期与自动化脚本 API Key</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>认证策略与 API Key</h3>
+              <p class="muted" id="sec-status-desc">当前状态加载中…</p>
+            </div>
+            <span class="badge" id="sec-status-badge">—</span>
+          </div>
+
+          <div id="sec-env-banner" class="alert warn hidden">
+            当前部分认证配置由环境变量（<code>STRM_GEN_AUTH_*</code> / <code>STRM_GEN_API_KEY</code>）托管，WebUI 对应项仅作只读展示。
+          </div>
+
+          <div class="form-grid">
+            <div class="field full">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="sec-enabled">
+                <span>启用 WebUI 与 API 登录认证（关闭后局域网内任何人可直接访问）</span>
+              </label>
+            </div>
+            <div class="field">
+              <label for="sec-session-hours">会话保持有效期（小时）</label>
+              <input id="sec-session-hours" type="number" min="1" max="8760" placeholder="168">
+              <span class="hint">默认 168 小时（7 天）</span>
+            </div>
+            <div class="field full">
+              <label for="sec-api-key">Bearer API Key（供脚本或自动化调用）</label>
+              <div class="input-with-action">
+                <input id="sec-api-key" placeholder="留空表示未启用 API Key">
+                <button type="button" class="btn ghost sm" id="btn-gen-apikey">随机生成</button>
+                <button type="button" class="btn ghost sm" id="btn-copy-apikey">复制</button>
+              </div>
+              <span class="hint">调用示例：<code>curl -H "Authorization: Bearer &lt;API_KEY&gt;" http://host:8080/api/tasks</code></span>
+            </div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn primary" id="btn-save-auth-settings">保存安全策略</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>管理员账号与密码</h3>
+              <p class="muted">采用 PBKDF2-SHA256 加密存储，修改密码后将自动吊销其它设备旧会话</p>
+            </div>
+          </div>
+          <form id="password-form" class="form-grid">
+            <div class="field" id="sec-cur-pass-wrap">
+              <label for="sec-cur-pass">当前密码</label>
+              <input id="sec-cur-pass" type="password" autocomplete="current-password" placeholder="输入当前密码">
+            </div>
+            <div class="field">
+              <label for="sec-username">管理员用户名</label>
+              <input id="sec-username" autocomplete="username" placeholder="admin">
+            </div>
+            <div class="field">
+              <label for="sec-new-pass">新密码（至少 6 位，不改密码可留空）</label>
+              <input id="sec-new-pass" type="password" autocomplete="new-password" placeholder="至少 6 位新密码">
+            </div>
+            <div class="field">
+              <label for="sec-new-pass2">确认新密码</label>
+              <input id="sec-new-pass2" type="password" autocomplete="new-password" placeholder="再次输入新密码">
+            </div>
+            <div class="field full">
+              <div class="actions" style="margin-top:4px">
+                <button type="submit" class="btn primary" id="btn-update-password">更新账号密码</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新建 / 编辑多源任务弹窗 -->
+  <div class="modal-mask" id="modal-mask">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modal-title">新建任务</h3>
+        <button type="button" class="icon-btn" id="btn-close-task" aria-label="关闭弹窗">✕</button>
       </div>
-      <div class="task-body">
-        <div>源目录：<code>${esc(t.source_dir)}</code></div>
-        <div>输出到：<code>${esc(t.target_dir)}</code></div>
-        ${t.mode === 'path_replace' ? `<div>前缀替换：<code>${esc(t.url_prefix)} → ${esc(t.prefix_to || '（去除）')}</code>${t.url_encode === false ? '（不编码）' : ''}${t.with_sign ? '（带签名）' : ''}</div>` : ''}
-        ${t.mode === 'alist_url' && t.public_url ? `<div>公网地址：<code>${esc(t.public_url)}</code></div>` : ''}
-        ${t.next_run ? `<div>下次运行：${fmtTime(t.next_run)}</div>` : ''}
+
+      <!-- 3 段式数据源切换器 -->
+      <div class="source-tabs" id="t-source-tabs" role="tablist">
+        <button type="button" class="source-tab active" data-source="openlist">
+          <strong>OpenList API</strong>
+          <span>数据源 A · 直链/追更</span>
+        </button>
+        <button type="button" class="source-tab" data-source="tree_115">
+          <strong>115 目录树</strong>
+          <span>数据源 B · 大库零风控</span>
+        </button>
+        <button type="button" class="source-tab" data-source="local_fs">
+          <strong>本地 NFS/SMB</strong>
+          <span>数据源 C · NAS 防唤醒</span>
+        </button>
       </div>
-      <div class="task-foot">
-        ${status}
-        <button class="btn sm" data-run="${esc(t.id)}" ${t.running || t.enabled === false ? 'disabled' : ''}>立即运行</button>
-        <button class="btn sm ghost" data-toggle="${esc(t.id)}">${t.enabled === false ? '启用' : '禁用'}</button>
-        <button class="btn sm ghost" data-edit="${esc(t.id)}">编辑</button>
-        <button class="btn sm ghost" data-copy="${esc(t.id)}">复制</button>
-        <button class="btn sm danger" data-del="${esc(t.id)}">删除</button>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="t-id">任务 ID *</label>
+          <input id="t-id" placeholder="movie">
+          <span class="hint">唯一标识，保存后不可修改</span>
+        </div>
+        <div class="field">
+          <label for="t-name">显示名称</label>
+          <input id="t-name" placeholder="例如：115 电影库">
+        </div>
+        <div class="field full">
+          <label for="t-cron">Cron 表达式（6 段：秒 分 时 日 月 星期）</label>
+          <input id="t-cron" placeholder="留空表示仅手动触发，如 0 0 3 * * *">
+          <div class="cron-chips">
+            <button type="button" class="chip" data-cron="0 0 */2 * * *">每 2 小时</button>
+            <button type="button" class="chip" data-cron="0 0 3 * * *">每天 03:00</button>
+            <button type="button" class="chip" data-cron="0 0 4 * * 0">每周日 04:00</button>
+            <button type="button" class="chip" data-cron="">仅手动</button>
+          </div>
+        </div>
       </div>
-    </div>`;
-  }).join('');
 
-  if (totalPages > 1) {
-    pager.style.display = '';
-    pager.innerHTML = `
-      <button class="btn sm" id="pager-prev" ${currentPage === 1 ? 'disabled' : ''}>上一页</button>
-      <span>第 ${currentPage} / ${totalPages} 页</span>
-      <button class="btn sm" id="pager-next" ${currentPage === totalPages ? 'disabled' : ''}>下一页</button>
-    `;
-    $('pager-prev').onclick = () => { if (currentPage > 1) { currentPage--; renderTasks(); } };
-    $('pager-next').onclick = () => { if (currentPage < totalPages) { currentPage++; renderTasks(); } };
-  } else {
-    pager.style.display = 'none';
-  }
-}
+      <!-- 数据源 A：OpenList 专属 -->
+      <div id="panel-openlist" class="source-panel">
+        <div class="form-grid">
+          <div class="field full">
+            <label for="t-ol-source">OpenList 源目录 *</label>
+            <input id="t-ol-source" placeholder="/115/剧集/追更">
+          </div>
+          <div class="field">
+            <label for="t-ol-mode">STRM 内容模式</label>
+            <select id="t-ol-mode">
+              <option value="alist_url">alist_url — 完整 OpenList 直链</option>
+              <option value="alist_path">alist_path — OpenList 内部路径</option>
+              <option value="path_replace">path_replace — 替换 URL 前缀</option>
+            </select>
+          </div>
+          <div class="field hidden" id="ol-public-wrap">
+            <label for="t-ol-public">公网地址（public_url，可选）</label>
+            <input id="t-ol-public" placeholder="https://alist-public.example.com">
+          </div>
+          <div class="field full hidden" id="ol-replace-wrap">
+            <label>前缀替换规则（url_prefix → prefix_to）</label>
+            <div class="inline-pair">
+              <input id="t-ol-prefix" placeholder="替换自：https://alist.example.com/d/nas">
+              <span>→</span>
+              <input id="t-ol-prefix-to" placeholder="替换为：/mnt/nas（留空即去除）">
+            </div>
+            <label class="checkbox-inline"><input type="checkbox" id="t-ol-urlencode" checked> URL 编码路径（生成本地明文路径时取消勾选）</label>
+            <label class="checkbox-inline"><input type="checkbox" id="t-ol-withsign"> 附加签名（?sign=，仅替换为 http(s) 链接时开启）</label>
+          </div>
+        </div>
+      </div>
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
+      <!-- 数据源 B：115 目录树专属 -->
+      <div id="panel-tree_115" class="source-panel hidden">
+        <div class="form-grid">
+          <div class="field full">
+            <label for="t-tr-file">目录树文件路径或通配符 *</label>
+            <input id="t-tr-file" placeholder="/mnt/115/media/根目录*_目录树.txt">
+            <span class="hint">支持 UTF-16LE/BE 与 UTF-8；含 * 时自动选取最新非空文件</span>
+          </div>
+          <div class="field">
+            <label for="t-tr-source">树内截取根前缀 *</label>
+            <input id="t-tr-source" placeholder="/media/电影">
+          </div>
+          <div class="field">
+            <label for="t-tr-mode">输出模式</label>
+            <select id="t-tr-mode">
+              <option value="cd2_webdav">cd2_webdav — WebDAV HTTP（抗 CD2 掉挂载）</option>
+              <option value="mount_path">mount_path — 本地挂载路径 (/mnt/...)</option>
+            </select>
+          </div>
+          <div class="field" id="tr-webdav-prefix-wrap">
+            <label for="t-tr-webdav-prefix">WebDAV 路径前缀 *</label>
+            <input id="t-tr-webdav-prefix" placeholder="/115/media/电影">
+          </div>
+          <div class="field" id="tr-public-wrap">
+            <label for="t-tr-public">覆盖 WebDAV 基址（public_url，可选）</label>
+            <input id="t-tr-public" placeholder="http://192.168.1.10:19799/dav">
+          </div>
+          <div class="field full">
+            <label for="t-tr-mount-root" id="tr-mount-label">本地挂载前缀（mount_root）</label>
+            <input id="t-tr-mount-root" placeholder="/mnt/115/media/电影">
+            <span class="hint" id="tr-mount-hint">cd2_webdav 下可选填以加速伴生文件本地读取；留空则走限速 WebDAV 下载</span>
+          </div>
+          <div class="field full" id="tr-webdav-flags">
+            <label class="checkbox-inline"><input type="checkbox" id="t-tr-urlencode" checked> URL 逐段编码（处理空格、中文与 #/? 特殊字符）</label>
+            <label class="checkbox-inline"><input type="checkbox" id="t-tr-embedauth"> 在 .strm 链接内嵌入 user:pass@ 凭证（走 Nginx 反代注头时请保持取消）</label>
+          </div>
+        </div>
+      </div>
 
-function fillServerForm() {
-  $('alist-url').value = config.alist?.base_url || '';
-  $('alist-token').value = config.alist?.token || '';
-  $('alist-ua').value = config.alist?.user_agent || '';
-  $('alist-wait').value = config.alist?.wait_time ?? 0;
-  $('server-listen').value = config.server?.listen || ':8080';
-}
+      <!-- 数据源 C：本地 NFS/SMB 专属 -->
+      <div id="panel-local_fs" class="source-panel hidden">
+        <div class="form-grid">
+          <div class="field full">
+            <label for="t-fs-source">本地源目录（NFS/SMB 挂载绝对路径）*</label>
+            <input id="t-fs-source" placeholder="/mnt/nas/movies">
+          </div>
+          <div class="field">
+            <label for="t-fs-mode">输出模式</label>
+            <select id="t-fs-mode">
+              <option value="http_url">http_url — 局域网静态 HTTP（推荐，零唤醒）</option>
+              <option value="local_path">local_path — 本地路径 / 前缀重映射</option>
+            </select>
+          </div>
+          <div class="field" id="fs-http-wrap">
+            <label for="t-fs-http-prefix">HTTP 访问前缀 *</label>
+            <input id="t-fs-http-prefix" placeholder="http://192.168.1.20:8090/movies">
+          </div>
+          <div class="field hidden" id="fs-prefix-to-wrap">
+            <label for="t-fs-prefix-to">路径重映射前缀（prefix_to，可选）</label>
+            <input id="t-fs-prefix-to" placeholder="留空则写入原始 source_dir 路径">
+          </div>
+          <div class="field full">
+            <label for="t-fs-sentinel">挂载点哨兵文件（可选，强烈建议配置）</label>
+            <input id="t-fs-sentinel" placeholder="/mnt/nas/movies/.strm-mounted">
+            <span class="hint">文件不存在时判定 NFS/SMB 断联，立即中止任务并阻断同步删除</span>
+          </div>
+          <div class="field full">
+            <label class="checkbox-inline hidden" id="fs-urlencode-wrap"><input type="checkbox" id="t-fs-urlencode" checked> URL 逐段编码路径</label>
+            <label class="checkbox-inline"><input type="checkbox" id="t-fs-skipsym" checked> 跳过符号链接（防止循环目录死循环）</label>
+          </div>
+        </div>
+      </div>
 
-async function loadConfig() {
-  config = await api('/api/config');
-  fillServerForm();
-}
+      <!-- 源测试结果条 -->
+      <div class="modal-source-test">
+        <button type="button" class="btn ghost sm" id="btn-test-task-source">测试数据源连通性</button>
+        <span id="task-source-test-msg" class="muted"></span>
+      </div>
 
-// 保存前先拉取最新服务端配置做合并，避免多标签页或并发编辑覆盖他人改动，并在保存后回刷规范化结果。
-async function updateConfig(updater) {
-  const latest = await api('/api/config');
-  const next = JSON.parse(JSON.stringify(latest));
-  if (updater(next) === false) return false;
-  await api('/api/config', { method: 'PUT', body: JSON.stringify(next) });
-  await loadConfig();
-  return true;
-}
+      <!-- 通用目标与策略配置 -->
+      <div class="form-grid" style="margin-top:12px">
+        <div class="field full">
+          <label for="t-target">本地输出目录（target_dir，SSD 目录）*</label>
+          <input id="t-target" placeholder="/opt/appdata/emby/strm/电影">
+        </div>
+        <div class="field">
+          <label for="t-concurrency">并发数</label>
+          <input id="t-concurrency" type="number" min="1" placeholder="50">
+        </div>
+        <div class="field">
+          <label for="t-exts">视频后缀（逗号分隔，留空用默认）</label>
+          <input id="t-exts" placeholder=".mp4, .mkv, .ts">
+        </div>
 
-async function refresh() {
-  tasks = await api('/api/tasks');
-  renderTasks();
-}
+        <div class="field full switches-grid">
+          <label class="checkbox-inline"><input type="checkbox" id="t-enabled" checked> 启用任务</label>
+          <label class="checkbox-inline"><input type="checkbox" id="t-overwrite"> 覆盖已有文件</label>
+          <label class="checkbox-inline"><input type="checkbox" id="t-only-new"> 仅处理新增（only_new 基线）</label>
+          <label class="checkbox-inline"><input type="checkbox" id="t-sync"> 同步删除过期 .strm（sync_delete）</label>
+        </div>
 
-// --- 事件绑定 ---
+        <div class="field hidden" id="t-min-videos-wrap">
+          <label for="t-min-videos">删除护栏最低视频数（min_videos_for_delete）</label>
+          <input id="t-min-videos" type="number" min="1" placeholder="1">
+          <span class="hint">扫描到的视频数低于此阈值时跳过同步删除，防截断误删</span>
+          <span class="hint hidden" id="t-tree-checksum-hint">115 目录树需要同名 .sha256 校验文件才会执行同步删除</span>
+        </div>
 
-$('btn-test').onclick = async () => {
-  const el = $('test-result');
-  el.textContent = '测试中…'; el.style.color = 'var(--muted)';
-  try {
-    await api('/api/alist/test', {
-      method: 'POST',
-      body: JSON.stringify({ base_url: $('alist-url').value.trim(), token: $('alist-token').value.trim(), user_agent: $('alist-ua').value.trim() }),
-    });
-    el.textContent = '✓ 连接成功'; el.style.color = 'var(--green)';
-  } catch (e) {
-    el.textContent = '✗ ' + e.message; el.style.color = 'var(--red)';
-  }
-};
+        <div class="field full divider-top">
+          <label class="checkbox-inline"><input type="checkbox" id="t-dl-enable"> 本地化伴生文件（字幕 / 海报 / NFO 到 SSD）</label>
+        </div>
+        <div class="field full hidden" id="dl-field">
+          <div class="switches-grid">
+            <label class="checkbox-inline"><input type="checkbox" id="t-dl-subtitle"> 字幕 (.ass/.srt/.ssa/.sub)</label>
+            <label class="checkbox-inline"><input type="checkbox" id="t-dl-image"> 图片 (.png/.jpg/.jpeg)</label>
+            <label class="checkbox-inline"><input type="checkbox" id="t-dl-nfo"> NFO (.nfo)</label>
+          </div>
+          <div class="form-grid" style="margin-top:10px">
+            <div class="field">
+              <label for="t-dl-other">其他后缀（逗号分隔）</label>
+              <input id="t-dl-other" placeholder=".zip, .md">
+            </div>
+            <div class="field">
+              <label for="t-dl-concurrency">伴生下载并发数</label>
+              <input id="t-dl-concurrency" type="number" min="1" placeholder="5">
+            </div>
+          </div>
+        </div>
+      </div>
 
-$('btn-save-server').onclick = async () => {
-  try {
-    await updateConfig(next => {
-      next.server = { listen: $('server-listen').value.trim() || ':8080' };
-      next.alist = {
-        base_url: $('alist-url').value.trim(),
-        token: $('alist-token').value.trim(),
-        user_agent: $('alist-ua').value.trim(),
-        wait_time: parseInt($('alist-wait').value) || 0,
-      };
-    });
-    toast('配置已保存并热加载');
-  } catch (e) { toast(e.message, true); }
-};
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-save-task">保存任务</button>
+        <button type="button" class="btn ghost" id="btn-cancel-task">取消</button>
+      </div>
+    </div>
+  </div>
 
-$('btn-new-task').onclick = () => openTaskModal(null);
-$('btn-cancel-task').onclick = () => $('modal-mask').classList.remove('show');
-$('modal-mask').onclick = e => { if (e.target === $('modal-mask')) $('modal-mask').classList.remove('show'); };
-// 复制任务弹窗：填写新 ID 后保存副本，并直接打开编辑表单
-let copySrc = null;
-function openCopyDialog(src) {
-  copySrc = src;
-  const existing = config?.tasks || tasks;
-  let newId = `${src.id}-copy`, n = 2;
-  while (existing.some(t => t.id === newId)) newId = `${src.id}-copy-${n++}`;
-  $('copy-id').value = newId;
-  // 上次复制成功后按钮仍处禁用态，打开弹窗时复位
-  $('btn-copy-confirm').disabled = false;
-  $('copy-mask').classList.add('show');
-  $('copy-id').focus();
-  $('copy-id').select();
-}
-$('btn-copy-cancel').onclick = () => $('copy-mask').classList.remove('show');
-$('copy-mask').onclick = e => { if (e.target === $('copy-mask')) $('copy-mask').classList.remove('show'); };
-$('btn-copy-confirm').onclick = async () => {
-  const btn = $('btn-copy-confirm');
-  const newId = $('copy-id').value.trim();
-  if (!newId) { toast('任务 ID 不能为空', true); return; }
-  btn.disabled = true;
-  try {
-    let createdTask = null;
-    await updateConfig(next => {
-      const list = next.tasks || [];
-      if (list.some(t => t.id === newId)) {
-        throw new Error('任务 ID 已存在');
-      }
-      const srcTask = list.find(t => t.id === copySrc.id);
-      if (!srcTask) {
-        throw new Error('原任务已不存在，请刷新后重试');
-      }
-      const dup = JSON.parse(JSON.stringify(srcTask));
-      dup.id = newId;
-      dup.name = `${srcTask.name || srcTask.id} 副本`;
-      // 副本默认禁用，并清空定时/同步删除，避免与原任务冲突
-      // （副本启用时若 target_dir 仍与开启 sync_delete 的任务重叠，会被后端 Validate 拒绝）
-      dup.enabled = false;
-      dup.sync_delete = false;
-      dup.cron = '';
-      next.tasks = [...list, dup];
-      createdTask = dup;
-    });
-    $('copy-mask').classList.remove('show');
-    toast('任务已复制');
-    refresh().catch(() => {});
-    if (createdTask) openTaskModal(createdTask);
-  } catch (err) { toast(err.message, true); btn.disabled = false; }
-};
-$('t-mode').onchange = () => {
-  $('prefix-field').style.display = $('t-mode').value === 'path_replace' ? '' : 'none';
-  $('public-url-field').style.display = $('t-mode').value === 'alist_url' ? '' : 'none';
-};
-$('t-dl-enable').onchange = () => {
-  $('dl-field').style.display = $('t-dl-enable').checked ? '' : 'none';
-};
+  <!-- 复制任务弹窗 -->
+  <div class="modal-mask" id="copy-mask">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>复制任务</h3>
+        <button type="button" class="icon-btn" id="btn-copy-close" aria-label="关闭">✕</button>
+      </div>
+      <p class="muted" style="font-size:13px">副本将默认禁用，并清空定时与同步删除，避免与原任务输出目录冲突；保存后请修改配置再启用。</p>
+      <div class="field" style="margin-top:12px">
+        <label for="copy-id">新任务 ID *</label>
+        <input id="copy-id" placeholder="movie-copy">
+      </div>
+      <div class="actions">
+        <button type="button" class="btn primary" id="btn-copy-confirm">复制并编辑</button>
+        <button type="button" class="btn ghost" id="btn-copy-cancel">取消</button>
+      </div>
+    </div>
+  </div>
 
-function openTaskModal(task) {
-  editingId = task ? task.id : null;
-  $('modal-title').textContent = task ? '编辑任务' : '新建任务';
-  $('t-id').value = task?.id || '';
-  $('t-id').disabled = !!task;
-  $('t-name').value = task?.name || '';
-  $('t-cron').value = task?.cron || '';
-  $('t-source').value = task?.source_dir || '';
-  $('t-target').value = task?.target_dir || '';
-  $('t-mode').value = task?.mode || 'alist_url';
-  $('t-mode').onchange();
-  $('t-public-url').value = task?.public_url || '';
-  $('t-prefix').value = task?.url_prefix || '';
-  $('t-prefix-to').value = task?.prefix_to || '';
-  $('t-url-encode').checked = task?.url_encode !== false;
-  $('t-with-sign').checked = !!task?.with_sign;
-  $('t-concurrency').value = task?.concurrency || 50;
-  $('t-exts').value = (task?.video_exts || []).join(', ');
-  $('t-overwrite').checked = !!task?.overwrite;
-  $('t-sync').checked = !!task?.sync_delete;
-  $('t-only-new').checked = !!task?.only_new;
-  $('t-enabled').checked = task?.enabled !== false;
-  const dl = task?.download || {};
-  $('t-dl-enable').checked = !!dl.enable;
-  $('t-dl-enable').onchange();
-  $('t-dl-subtitle').checked = !!dl.subtitle;
-  $('t-dl-image').checked = !!dl.image;
-  $('t-dl-nfo').checked = !!dl.nfo;
-  $('t-dl-other').value = (dl.other_ext || []).join(', ');
-  $('t-dl-concurrency').value = dl.concurrency || 5;
-  $('modal-mask').classList.add('show');
-}
-
-$('btn-save-task').onclick = async () => {
-  const mode = $('t-mode').value;
-  const task = {
-    id: $('t-id').value.trim(),
-    name: $('t-name').value.trim(),
-    enabled: $('t-enabled').checked,
-    cron: $('t-cron').value.trim(),
-    source_dir: $('t-source').value.trim(),
-    target_dir: $('t-target').value.trim(),
-    mode,
-    public_url: mode === 'alist_url' ? $('t-public-url').value.trim() : '',
-    url_prefix: mode === 'path_replace' ? $('t-prefix').value.trim() : '',
-    prefix_to: mode === 'path_replace' ? $('t-prefix-to').value.trim() : '',
-    url_encode: mode === 'path_replace' ? $('t-url-encode').checked : true,
-    with_sign: mode === 'path_replace' ? $('t-with-sign').checked : false,
-    overwrite: $('t-overwrite').checked,
-    sync_delete: $('t-sync').checked,
-    only_new: $('t-only-new').checked,
-    concurrency: parseInt($('t-concurrency').value) || 50,
-    video_exts: $('t-exts').value.split(',').map(s => s.trim()).filter(Boolean),
-    download: {
-      enable: $('t-dl-enable').checked,
-      subtitle: $('t-dl-subtitle').checked,
-      image: $('t-dl-image').checked,
-      nfo: $('t-dl-nfo').checked,
-      other_ext: $('t-dl-other').value.split(',').map(s => s.trim()).filter(Boolean),
-      concurrency: parseInt($('t-dl-concurrency').value) || 5,
-    },
-  };
-  if (!task.id || !task.source_dir || !task.target_dir) {
-    toast('任务 ID、源目录、输出目录为必填项', true); return;
-  }
-  try {
-    await updateConfig(next => {
-      const list = next.tasks || [];
-      if (editingId === null) {
-        if (list.some(t => t.id === task.id)) {
-          throw new Error('任务 ID 已存在');
-        }
-        next.tasks = [...list, task];
-      } else {
-        if (!list.some(t => t.id === editingId)) {
-          throw new Error('任务已被删除，无法保存');
-        }
-        next.tasks = list.map(t => t.id === editingId ? task : t);
-      }
-    });
-    $('modal-mask').classList.remove('show');
-    toast('任务已保存');
-    refresh().catch(() => {});
-  } catch (e) { toast(e.message, true); }
-};
-
-$('task-list').onclick = async e => {
-  const btn = e.target.closest('button');
-  if (!btn) return;
-  const { run, edit, del, toggle, copy } = btn.dataset;
-  if (run) {
-    btn.disabled = true;
-    try {
-      await api(`/api/tasks/${encodeURIComponent(run)}/run`, { method: 'POST' });
-      toast('任务已触发');
-      await refresh().catch(() => {});
-    } catch (err) { toast(err.message, true); btn.disabled = false; }
-  } else if (toggle) {
-    btn.disabled = true;
-    try {
-      let enabledAfter = false;
-      await updateConfig(next => {
-        const list = next.tasks || [];
-        const target = list.find(t => t.id === toggle);
-        if (!target) throw new Error('任务不存在');
-        enabledAfter = target.enabled === false;
-        next.tasks = list.map(t => t.id === toggle ? { ...t, enabled: enabledAfter } : t);
-      });
-      toast(enabledAfter ? '任务已启用' : '任务已禁用');
-      refresh().catch(() => {});
-    } catch (err) { toast(err.message, true); btn.disabled = false; }
-  } else if (copy) {
-    const src = (config?.tasks || tasks).find(t => t.id === copy);
-    if (!src) { toast('未找到原任务', true); return; }
-    openCopyDialog(src);
-  } else if (edit) {
-    const t = (config?.tasks || []).find(t => t.id === edit) || tasks.find(t => t.id === edit);
-    openTaskModal(t);
-  } else if (del) {
-    if (!confirm(`确定删除任务「${del}」？（不会删除已生成的 strm 文件）`)) return;
-    btn.disabled = true;
-    try {
-      await updateConfig(next => {
-        next.tasks = (next.tasks || []).filter(t => t.id !== del);
-      });
-      toast('已删除');
-      refresh().catch(() => {});
-    } catch (err) { toast(err.message, true); btn.disabled = false; }
-  }
-};
-
-// --- 初始化与轮询 ---
-
-(async () => {
-  try {
-    const ver = await api('/api/version');
-    $('version').textContent = ver.version || 'dev';
-  } catch (e) {
-    $('version').textContent = 'dev';
-  }
-  try {
-    await loadConfig();
-    await refresh();
-  } catch (e) {
-    toast('加载失败: ' + e.message, true);
-  }
-  setInterval(() => {
-    if (tasks.some(t => t.running)) refresh().catch(() => {});
-  }, 2000);
-  setInterval(() => refresh().catch(() => {}), 15000);
-})();
-</script>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
 </body>
 </html>

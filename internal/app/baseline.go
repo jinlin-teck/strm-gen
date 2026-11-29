@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -42,8 +43,8 @@ func (s *baselineStore) path(taskID string) (string, bool) {
 	return p, true
 }
 
-// Load 读取任务快照；文件不存在、损坏、taskID 非法或 key 不匹配时返回 false。
-func (s *baselineStore) Load(taskID string, key uint64) ([]string, bool) {
+// Load 读取指纹匹配的任务快照；指纹列表可包含兼容旧版的值。
+func (s *baselineStore) Load(taskID string, keys ...uint64) ([]string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.path(taskID)
@@ -59,7 +60,7 @@ func (s *baselineStore) Load(taskID string, key uint64) ([]string, bool) {
 		s.log.Warn("基线快照文件损坏，已忽略", "path", p, "err", err)
 		return nil, false
 	}
-	if f.Key != key {
+	if !slices.Contains(keys, f.Key) {
 		return nil, false
 	}
 	if f.Entries == nil {

@@ -1,4 +1,4 @@
-// openlist-strm：从 OpenList/Alist 生成 .strm 文件的轻量服务，带 WebUI。
+// strm-gen：支持 OpenList、115 目录树与本地 NFS/SMB 的轻量多数据源 .strm 生成服务，带 WebUI。
 package main
 
 import (
@@ -14,12 +14,12 @@ import (
 	"syscall"
 	"time"
 
-	"openlist-strm/internal/api"
-	"openlist-strm/internal/app"
+	"strm-gen/internal/api"
+	"strm-gen/internal/app"
 )
 
 // Version 是应用版本号，发布时随 git tag 同步更新。
-const Version = "2.0.0"
+const Version = "3.0.0"
 
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "配置文件路径")
@@ -30,7 +30,7 @@ func main() {
 	api.SetVersion(Version)
 
 	if *showVersion {
-		fmt.Println("openlist-strm", Version)
+		fmt.Println("strm-gen", Version)
 		return
 	}
 

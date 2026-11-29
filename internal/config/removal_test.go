@@ -40,7 +40,11 @@ func TestExampleConfigLoads(t *testing.T) {
 	if err := os.WriteFile(file, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(file); err != nil {
+	cfg, err := Load(file)
+	if err != nil {
 		t.Fatalf("示例配置加载失败: %v", err)
+	}
+	if len(cfg.Tasks) < 4 {
+		t.Fatalf("示例配置应包含多数据源任务示例，实际任务数: %d", len(cfg.Tasks))
 	}
 }

@@ -1,16 +1,25 @@
 services:
-  openlist-strm:
-    image: ghcr.io/jinlin-teck/openlist-strm:latest
+  strm-gen:
+    image: ghcr.io/jinlin-teck/strm-gen:latest
     # 如需本地构建，注释掉上面 image 行并取消下面 build 行注释
     # build: .
-    container_name: openlist-strm
+    container_name: strm-gen
     restart: unless-stopped
     ports:
       - "8080:8080"
     environment:
       TZ: Asia/Shanghai   # cron 定时按此时区执行
+      STRM_GEN_SETUP_TOKEN: ${STRM_GEN_SETUP_TOKEN:-}  # 首次引导令牌，从 .env 注入
+      # 可选：通过环境变量托管 WebUI 登录认证（不写入 config.yaml）
+      # STRM_GEN_AUTH_USERNAME: admin
+      # STRM_GEN_AUTH_PASSWORD: change-me
+      # STRM_GEN_API_KEY: ""
     volumes:
       # 配置文件（首次把 config.example.yaml 复制为 config.yaml 并修改）
       - ./config:/app/config
       # strm 输出目录：宿主机路径需与 config.yaml 中 tasks[].target_dir 一致
       - /opt/appdata/emby/strm:/opt/appdata/emby/strm
+      # 可选：数据源 B（tree_115）读取目录树或本地伴生文件时按需挂载
+      # - /mnt/115:/mnt/115:rslave
+      # 可选：数据源 C（local_fs）扫描本地 NFS/SMB 挂载目录（只读更安全）
+      # - /mnt/nas:/mnt/nas:ro

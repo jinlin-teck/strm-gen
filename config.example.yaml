@@ -1,34 +1,136 @@
 server:
   listen: ":8080"          # WebUI/API 监听地址
+  # auth:                  # 留空且无密码时使用 STRM_GEN_SETUP_TOKEN 环境变量完成引导
+  #   enabled: true        # 设为 false 可关闭认证（仅建议内网使用）
+  #   username: "admin"    # 管理员用户名，默认 admin
+  #   password_hash: ""    # 由 WebUI 初始化/改密自动写入 PBKDF2-SHA256 哈希，勿手动填明文
+  #   session_hours: 168   # 「记住登录」Cookie 有效期（小时），默认 168（7 天）
+  #   api_key: ""          # 可选 Bearer API Key，供脚本调用 /api/*
 
+# 全局连接配置（按需填写：仅存在对应启用任务的 source_type 时才要求必填）
 alist:
-  base_url: "https://alist.example.com"   # OpenList/Alist 服务器地址
-  token: "openlist-xxx"                   # API 令牌（仅支持令牌认证）
-  wait_time: 0                            # API 请求最小间隔（毫秒），0 表示不限速
-  user_agent: ""                          # HTTP User-Agent，留空用默认浏览器 UA；115 等网盘按 UA 校验下载签名
+  base_url: "https://alist.example.com"
+  token: "openlist-your-token"
+  wait_time: 200           # API 请求最小间隔（毫秒），0 表示不限速
+  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+cd2:
+  # CloudDrive2 WebDAV 服务基址（数据源 B 使用 cd2_webdav 模式时必填）
+  webdav_url: "http://192.168.1.10:19798/dav"
+  # 建议创建专用只读账号；若留空则不带认证头（需 CD2 或反代侧放行内网）
+  username: ""
+  password: ""
+  # 伴生文件通过 WebDAV 下载时的最小请求间隔（毫秒），防止高并发触发 115 风控
+  wait_time: 150
 
 tasks:
-  - id: "movie"                           # 任务唯一 ID
-    name: "电影"                          # 显示名称
-    enabled: true                         # 是否启用；禁用后定时/手动均不会运行
-    cron: "0 0 3 * * *"                   # 6 段 cron（秒 分 时 日 月 星期），留空则仅手动触发
-    source_dir: "/nas/movies"             # OpenList 上的源目录
-    target_dir: "/media/movies"           # 本地 strm 输出目录
-    mode: "path_replace"                  # strm 内容模式：alist_url（默认）/ alist_path / path_replace
-    public_url: ""                        # alist_url：把直链域名替换为该公网地址（内网 API 取链、公网播放；签名仍有效），留空不替换
-    url_prefix: "https://alist.example.com/d/nas"  # path_replace：被替换的 URL 前缀（url_encode 为 true 时按编码后的形式匹配，路径含中文等非 ASCII 字符时前缀也需是编码后形式）
-    prefix_to: ""                         # path_replace：替换为（留空即仅去除前缀；可填挂载路径如 /mnt/rclone/nas，或另一个 OpenList 域名前缀，实现多网盘路径转换）
-    url_encode: true                      # path_replace：路径是否 URL 编码（生成本地明文路径时设为 false）
-    with_sign: false                      # path_replace：URL 末尾是否附加签名（?sign=），仅 prefix_to 仍是 http(s) URL 时开启；替换为本地/挂载路径时保持 false
-    overwrite: false                      # 是否覆盖已存在的 strm / 伴生文件
-    concurrency: 50                       # 并发处理数
-    video_exts: []                        # 视频后缀，留空使用默认列表
-    sync_delete: false                    # 是否删除远端已不存在的本地 strm（扫描为 0 或存在失败项时自动跳过；多任务共用 target_dir 时禁止开启）
-    only_new: false                       # 仅处理基线后新增/变化的文件；开启后首次运行只建立基线快照（存量不生成 strm）
-    download:                             # 伴生文件下载
-      enable: false
-      subtitle: false                     # 字幕：.ass .srt .ssa .sub
-      image: false                        # 图片：.png .jpg .jpeg
-      nfo: false                          # NFO：.nfo
-      other_ext: []                       # 其他自定义后缀
-      concurrency: 5                      # 下载并发数
+  # =========================================================================
+  # 示例 1：数据源 A（openlist）—— 保持与 openlist-strm 完全一致
+  # 适合：115 日常追更小目录、需要 302 直链或 OpenList 路径的场景
+  # =========================================================================
+  - id: "115-daily-tv"
+    name: "115 追更剧集（OpenList 增量）"
+    enabled: true
+    source_type: "openlist"          # 默认值，可省略以兼容旧配置
+    cron: "0 0 */2 * * *"            # 每 2 小时一次（6 段带秒）
+    source_dir: "/115/剧集/追更"
+    target_dir: "/opt/appdata/emby/strm/115追更"
+    mode: "alist_url"                # alist_url / alist_path / path_replace
+    public_url: ""
+    overwrite: false
+    only_new: true
+    sync_delete: true
+    concurrency: 20
+    download:
+      enable: true
+      subtitle: true
+      image: true
+      nfo: true
+      concurrency: 3
+
+  # =========================================================================
+  # 示例 2：数据源 B（tree_115 + cd2_webdav HTTP 模式）—— 核心推荐
+  # 适合：115 超大冷库，零列目录风控；生成 WebDAV HTTP 链接，摆脱 CD2 重启导致
+  #       Emby 容器挂载句柄失效问题（配合本地 nginx 反代注头可隐藏 URL 密码）
+  # =========================================================================
+  - id: "115-archive-webdav"
+    name: "115 冷库（目录树 -> CD2 WebDAV HTTP）"
+    enabled: true
+    source_type: "tree_115"
+    cron: ""                         # 推荐手动触发（每次手工在 115 导出目录树后点运行）
+    # 支持精确路径或 glob（自动匹配最新修改时间的目录树文件）
+    tree_file: "/mnt/115/media/根目录*_目录树.txt"
+    # 目录树内部要截取的根前缀（与导出时的根目录层级对齐）
+    source_dir: "/media/电影"
+    target_dir: "/opt/appdata/emby/strm/115电影"
+    mode: "cd2_webdav"               # mount_path | cd2_webdav
+    # 目录树相对路径拼到 WebDAV 时的远端根目录前缀（对应 CD2 中 /media/电影 的路径）
+    webdav_prefix: "/115/media/电影"
+    # 可选：覆盖全局 cd2.webdav_url（例如改写为内网 Nginx 反代无密地址 http://192.168.1.10:19799/dav）
+    public_url: ""
+    # true=写入 URL 时带 user:pass@（如果 username 非空）；false=不带凭证（走反代注头或免密）
+    embed_auth: false
+    url_encode: true
+    # 目录树文本中对应的本地挂载前缀，用于伴生文件本地读取（若走 WebDAV 下载可留空）
+    mount_root: "/mnt/115/media/电影"
+    overwrite: false
+    only_new: false
+    sync_delete: true
+    # 同步删除要求同名 .sha256 校验文件匹配，并至少解析出 N 个视频（默认 1）
+    min_videos_for_delete: 10
+    concurrency: 50
+    download:
+      # 注意：伴生文件下载会触发 CD2 向 115 读取文件，存量库建议低并发或按需开启
+      enable: true
+      subtitle: true
+      image: false
+      nfo: false
+      concurrency: 2
+
+  # =========================================================================
+  # 示例 3：数据源 B（tree_115 + mount_path 本地挂载模式）
+  # 适合：Emby 容器直挂 /mnt/115（宿主机挂载需加 :rslave）
+  # =========================================================================
+  - id: "115-archive-mount"
+    name: "115 纪录片（目录树 -> /mnt 路径）"
+    enabled: false
+    source_type: "tree_115"
+    tree_file: "/mnt/115/media/根目录*_目录树.txt"
+    source_dir: "/media/纪录片"
+    target_dir: "/opt/appdata/emby/strm/115纪录片"
+    mode: "mount_path"
+    mount_root: "/mnt/115/media/纪录片"
+    overwrite: false
+    sync_delete: true
+    concurrency: 50
+
+  # =========================================================================
+  # 示例 4：数据源 C（local_fs：NFS/SMB 挂载 -> 局域网 HTTP .strm）
+  # 适合：本地机械硬盘 NAS；Emby 只扫 SSD 上的 .strm 和 NFO/海报，浏览零唤醒
+  # =========================================================================
+  - id: "nas-movies-http"
+    name: "本地 NAS 电影（NFS -> 局域网 HTTP）"
+    enabled: true
+    source_type: "local_fs"
+    cron: "0 0 4 * * 0"              # 每周日凌晨 4 点扫一次，尽量减少机械硬盘唤醒
+    source_dir: "/mnt/nas/movies"    # 宿主机 NFS/SMB 挂载点
+    target_dir: "/opt/appdata/emby/strm/NAS电影"
+    mode: "http_url"                 # http_url | local_path
+    # 将 source_dir 替换为 NAS 提供的局域网静态 HTTP 服务地址（Nginx/Caddy，需支持 Range）
+    http_prefix: "http://192.168.1.20:8090/movies"
+    url_encode: true
+    # 挂载点哨兵文件：必须存在且可读，否则判定 NFS/SMB 断联，中止任务并跳过 sync_delete
+    sentinel_file: "/mnt/nas/movies/.strm-mounted"
+    # 是否跳过目录级符号链接，默认 true（防死循环）
+    skip_symlinks: true
+    overwrite: false
+    only_new: true
+    sync_delete: true
+    concurrency: 32
+    download:
+      # 从 NFS 把字幕/海报/NFO 拷贝到 SSD 的 target_dir，保证 Emby 刷墙不唤醒机械盘
+      enable: true
+      subtitle: true
+      image: true
+      nfo: true
+      concurrency: 4

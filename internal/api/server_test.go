@@ -13,14 +13,20 @@ import (
 	"strings"
 	"testing"
 
-	"openlist-strm/internal/app"
-	"openlist-strm/internal/config"
+	"strm-gen/internal/app"
+	"strm-gen/internal/config"
 )
+
+func boolPtr(v bool) *bool { return &v }
 
 func TestConfigRejectsRemovedOptions(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	cfg := &config.Config{
+		Server: config.ServerConfig{
+			Listen: ":8080",
+			Auth:   config.AuthConfig{Enabled: boolPtr(false)},
+		},
 		Alist: config.AlistConfig{BaseURL: "https://alist.example.com", Token: "测试占位"},
 		Tasks: []config.TaskConfig{{ID: "movie", SourceDir: "/movies", TargetDir: filepath.Join(dir, "strm")}},
 	}
@@ -104,7 +110,8 @@ func TestRunTaskStatusCodesAndNoTOCTOU(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config.yaml")
 	disabled := false
 	cfg := &config.Config{
-		Alist: config.AlistConfig{BaseURL: openList.URL, Token: "tok"},
+		Server: config.ServerConfig{Listen: ":8080", Auth: config.AuthConfig{Enabled: boolPtr(false)}},
+		Alist:  config.AlistConfig{BaseURL: openList.URL, Token: "tok"},
 		Tasks: []config.TaskConfig{
 			{ID: "movie", SourceDir: "/movies", TargetDir: filepath.Join(dir, "strm1")},
 			{ID: "off", Enabled: &disabled, SourceDir: "/off", TargetDir: filepath.Join(dir, "strm2")},
@@ -173,8 +180,9 @@ func TestCSRFAndTestAlistValidation(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	cfg := &config.Config{
-		Alist: config.AlistConfig{BaseURL: openList.URL, Token: "tok"},
-		Tasks: []config.TaskConfig{{ID: "movie", SourceDir: "/movies", TargetDir: filepath.Join(dir, "strm")}},
+		Server: config.ServerConfig{Listen: ":8080", Auth: config.AuthConfig{Enabled: boolPtr(false)}},
+		Alist:  config.AlistConfig{BaseURL: openList.URL, Token: "tok"},
+		Tasks:  []config.TaskConfig{{ID: "movie", SourceDir: "/movies", TargetDir: filepath.Join(dir, "strm")}},
 	}
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
@@ -190,6 +198,7 @@ func TestCSRFAndTestAlistValidation(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/api/tasks/movie/run"},
 		{http.MethodPost, "/api/alist/test"},
+		{http.MethodPost, "/api/sources/test"},
 		{http.MethodPut, "/api/config"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
@@ -215,6 +224,7 @@ func TestCSRFAndTestAlistValidation(t *testing.T) {
 	// 非 JSON Content-Type 被拒 (415)
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/api/alist/test"},
+		{http.MethodPost, "/api/sources/test"},
 		{http.MethodPut, "/api/config"},
 	} {
 		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))

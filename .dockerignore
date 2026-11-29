@@ -1,7 +1,16 @@
-# git 上下文精简，加快构建
+# git 上下文精简，加快构建，排除本地私有配置与脚本
 .git
 dist
+strm-gen
 openlist-strm
 *.log
 config.yaml
+.env
 baselines
+install-local.sh
+install-local.compose.yml
+AGENTS.md
+.agents
+skills
+watch-state.json
+watch-snapshots

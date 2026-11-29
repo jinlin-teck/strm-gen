@@ -6,7 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"openlist-strm/internal/config"
+	"strm-gen/internal/config"
+	"strm-gen/internal/source"
 )
 
 func TestSkipFile(t *testing.T) {
@@ -25,21 +26,21 @@ func TestSkipFile(t *testing.T) {
 		{"movie.nfo", false},
 	}
 	for _, tc := range tests {
-		if got := skipFile(tc.name); got != tc.want {
-			t.Errorf("skipFile(%q) = %v, want %v", tc.name, got, tc.want)
+		if got := source.SkipBaseFile(tc.name); got != tc.want {
+			t.Errorf("SkipBaseFile(%q) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
 
 func TestCheckURLPrefix(t *testing.T) {
 	baseURL := "https://alist.example.com"
-	if err := checkURLPrefix(baseURL, "https://alist.example.com/d"); err != nil {
+	if err := source.CheckOpenListURLPrefix(baseURL, "https://alist.example.com/d"); err != nil {
 		t.Errorf("expected valid prefix, got %v", err)
 	}
-	if err := checkURLPrefix(baseURL, "https://alist.example.com/d/media"); err != nil {
+	if err := source.CheckOpenListURLPrefix(baseURL, "https://alist.example.com/d/media"); err != nil {
 		t.Errorf("expected valid prefix, got %v", err)
 	}
-	if err := checkURLPrefix(baseURL, "https://other.example.com/d"); err == nil {
+	if err := source.CheckOpenListURLPrefix(baseURL, "https://other.example.com/d"); err == nil {
 		t.Errorf("expected error for mismatch prefix, got nil")
 	}
 }
@@ -56,8 +57,8 @@ func TestIsPathTraversal(t *testing.T) {
 		{filepath.Join("foo", "bar"), false},
 	}
 	for _, tc := range tests {
-		if got := isPathTraversal(tc.rel); got != tc.want {
-			t.Errorf("isPathTraversal(%q) = %v, want %v", tc.rel, got, tc.want)
+		if got := source.IsPathTraversal(tc.rel); got != tc.want {
+			t.Errorf("IsPathTraversal(%q) = %v, want %v", tc.rel, got, tc.want)
 		}
 	}
 }
@@ -96,7 +97,7 @@ func TestLocalStrmPath(t *testing.T) {
 		SourceDir: "/nas/movies",
 		TargetDir: "/media/strm",
 	}
-	local, err := localStrmPath(task, "/nas/movies/action/hero.mp4")
+	local, err := localStrmPath(task, "action/hero.mp4")
 	if err != nil {
 		t.Fatalf("localStrmPath failed: %v", err)
 	}
@@ -105,9 +106,13 @@ func TestLocalStrmPath(t *testing.T) {
 		t.Errorf("got %q, want %q", local, expected)
 	}
 
-	_, err = localStrmPath(task, "/nas/other/hero.mp4")
+	_, err = localStrmPath(task, "../other/hero.mp4")
 	if err == nil {
 		t.Errorf("expected path traversal error, got nil")
+	}
+	_, err = localStrmPath(task, "a/../../other/hero.mp4")
+	if err == nil {
+		t.Errorf("expected nested path traversal error, got nil")
 	}
 }
 
@@ -125,8 +130,8 @@ func TestInvalidRemoteName(t *testing.T) {
 		{"movie.mp4", false},
 	}
 	for _, tc := range tests {
-		if got := invalidRemoteName(tc.name); got != tc.want {
-			t.Errorf("invalidRemoteName(%q) = %v, want %v", tc.name, got, tc.want)
+		if got := source.InvalidEntryName(tc.name); got != tc.want {
+			t.Errorf("InvalidEntryName(%q) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

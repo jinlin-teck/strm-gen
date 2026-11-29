@@ -1,4 +1,4 @@
-// Package api 提供配置管理与任务触发的 HTTP 接口，并内嵌 WebUI。
+// Package api 提供配置管理、认证鉴权、源连通性测试与任务触发的 HTTP 接口，并内嵌 WebUI。
 package api
 
 import (
@@ -12,11 +12,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
-	"openlist-strm/internal/app"
-	"openlist-strm/internal/config"
-	"openlist-strm/internal/strm"
+	"strm-gen/internal/app"
+	"strm-gen/internal/auth"
+	"strm-gen/internal/config"
+	"strm-gen/internal/source"
+	"strm-gen/internal/strm"
 )
 
 //go:embed web
@@ -24,14 +27,40 @@ var webFS embed.FS
 
 // Server 是 HTTP 服务。
 type Server struct {
-	app *app.App
-	mux *http.ServeMux
+	app      *app.App
+	mux      *http.ServeMux
+	handler  http.Handler
+	sessions *auth.SessionManager
+	limiter  *auth.LoginLimiter
+	loginSem chan struct{}
+	envAuth  envAuthConfig
+
+	authMu       sync.Mutex
+	authRevision uint64
 }
 
+// New 创建 HTTP API 服务并初始化会话、限流与安全响应头中间件。
 func New(a *app.App) *Server {
-	s := &Server{app: a, mux: http.NewServeMux()}
+	s := &Server{
+		app:      a,
+		mux:      http.NewServeMux(),
+		sessions: auth.NewSessionManager(),
+		limiter:  auth.NewLoginLimiter(),
+		loginSem: make(chan struct{}, 4),
+		envAuth:  loadEnvAuth(),
+	}
 	s.routes()
+	s.handler = withSecurityHeaders(s.mux)
 	return s
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 var version string
@@ -40,12 +69,22 @@ var version string
 func SetVersion(v string) { version = v }
 
 func (s *Server) routes() {
-	s.mux.HandleFunc("GET /api/config", s.getConfig)
-	s.mux.HandleFunc("PUT /api/config", s.putConfig)
-	s.mux.HandleFunc("GET /api/tasks", s.listTasks)
-	s.mux.HandleFunc("POST /api/tasks/{id}/run", s.runTask)
-	s.mux.HandleFunc("POST /api/alist/test", s.testAlist)
+	// 公开接口（版本、认证状态、初始化、登录、注销与前端静态页面）
 	s.mux.HandleFunc("GET /api/version", s.getVersion)
+	s.mux.HandleFunc("GET /api/auth/status", s.getAuthStatus)
+	s.mux.HandleFunc("POST /api/auth/setup", s.postAuthSetup)
+	s.mux.HandleFunc("POST /api/auth/login", s.postAuthLogin)
+	s.mux.HandleFunc("POST /api/auth/logout", s.postAuthLogout)
+
+	// 受保护业务接口
+	s.mux.HandleFunc("GET /api/config", s.requireAuth(s.getConfig))
+	s.mux.HandleFunc("PUT /api/config", s.requireAuth(s.putConfig))
+	s.mux.HandleFunc("GET /api/tasks", s.requireAuth(s.listTasks))
+	s.mux.HandleFunc("POST /api/tasks/{id}/run", s.requireAuth(s.runTask))
+	s.mux.HandleFunc("POST /api/alist/test", s.requireAuth(s.testAlist))
+	s.mux.HandleFunc("POST /api/sources/test", s.requireAuth(s.testSource))
+	s.mux.HandleFunc("POST /api/auth/password", s.requireAuth(s.postAuthPassword))
+	s.mux.HandleFunc("PUT /api/auth/settings", s.requireAuth(s.putAuthSettings))
 
 	static, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -54,7 +93,7 @@ func (s *Server) routes() {
 	s.mux.Handle("GET /", http.FileServerFS(static))
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.handler }
 
 // --- handlers ---
 
@@ -185,6 +224,67 @@ func (s *Server) testAlist(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+type sourceTestPayload struct {
+	app.SourceTestRequest
+	UseSaved bool `json:"use_saved"`
+}
+
+func (s *Server) testSource(w http.ResponseWriter, r *http.Request) {
+	if err := checkSameOrigin(r); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if err := checkJSONContentType(r); err != nil {
+		writeError(w, http.StatusUnsupportedMediaType, err.Error())
+		return
+	}
+	var payload sourceTestPayload
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil {
+		writeError(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
+		return
+	}
+
+	req := payload.SourceTestRequest
+	if payload.UseSaved {
+		cfg := s.app.Config()
+		normReqBase := config.NormalizeBaseURL(req.BaseURL)
+		if req.BaseURL == "" || source.SameOriginURL(normReqBase, cfg.Alist.BaseURL) {
+			if req.BaseURL == "" {
+				req.BaseURL = cfg.Alist.BaseURL
+			}
+			if req.Token == "" {
+				req.Token = cfg.Alist.Token
+			}
+			if req.UserAgent == "" {
+				req.UserAgent = cfg.Alist.UserAgent
+			}
+		}
+		normReqDAV := config.NormalizeBaseURL(req.WebDAVURL)
+		if req.WebDAVURL == "" || source.SameOriginURL(normReqDAV, cfg.CD2.WebDAVURL) {
+			if req.WebDAVURL == "" {
+				req.WebDAVURL = cfg.CD2.WebDAVURL
+			}
+			if req.Username == "" {
+				req.Username = cfg.CD2.Username
+			}
+			if req.Password == "" {
+				req.Password = cfg.CD2.Password
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	res, err := app.TestSource(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // --- helpers ---
 
 func checkSameOrigin(r *http.Request) error {
@@ -221,6 +321,7 @@ func (s *Server) getVersion(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

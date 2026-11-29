@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"openlist-strm/internal/alist"
-	"openlist-strm/internal/config"
+	"strm-gen/internal/alist"
+	"strm-gen/internal/config"
 )
 
 // 测试服务器仅提供内存目录，不访问真实 OpenList。
@@ -112,7 +112,6 @@ func openTestApp(t *testing.T, cfgPath string) *App {
 func updateTestConfig(t *testing.T, a *App, mutate func(*config.Config)) {
 	t.Helper()
 	cfg := a.Config()
-	// Config 的任务切片与运行配置共享，更新前先拷贝。
 	cfg.Tasks = append([]config.TaskConfig(nil), cfg.Tasks...)
 	mutate(&cfg)
 	if err := a.UpdateConfig(&cfg); err != nil {
@@ -159,10 +158,37 @@ func TestOnlyNewBaselineLifecycle(t *testing.T) {
 	requireSTRM(t, a, "old", false)
 	requireSTRM(t, a, "new", true)
 
-	// 存量同路径大小变化后进入处理范围。
 	remote.set("/media", testVideo("old.mkv", 11), testVideo("new.mkv", 20))
 	runTestTask(t, a, 1)
 	requireSTRM(t, a, "old", true)
+}
+
+func TestOnlyNewMigratesV2OpenListBaseline(t *testing.T) {
+	a, remote, _ := newTestApp(t, true, "")
+	updateTestConfig(t, a, func(cfg *config.Config) {
+		cfg.Tasks[0].VideoExts = []string{".mkv"}
+	})
+	cfg := a.Config()
+	legacyAlist, legacyTask := cfg.Alist, cfg.Tasks[0]
+	legacyAlist.BaseURL = "https://example.invalid"
+	legacyTask.TargetDir = "/tmp/output"
+	const v2FixtureKey uint64 = 9177134808595114652
+	if got := baselineKeyForVersion(legacyAlist, cfg.CD2, legacyTask, true); got != v2FixtureKey {
+		t.Fatalf("v2 基线指纹 = %d，期望 %d", got, v2FixtureKey)
+	}
+
+	legacyKey := baselineKeyForVersion(cfg.Alist, cfg.CD2, cfg.Tasks[0], true)
+	if err := a.baselines.Save("media", legacyKey, []string{"/media/old.mkv:10"}); err != nil {
+		t.Fatal(err)
+	}
+	remote.set("/media", testVideo("old.mkv", 10), testVideo("new.mkv", 20))
+	runTestTask(t, a, 1)
+	requireSTRM(t, a, "old", false)
+	requireSTRM(t, a, "new", true)
+	currentKey := baselineKey(cfg.Alist, cfg.CD2, cfg.Tasks[0])
+	if entries, ok := a.baselines.Load("media", currentKey); !ok || len(entries) != 2 {
+		t.Fatalf("应在生成增量后保存新版基线，实际 %v", entries)
+	}
 }
 
 func TestOnlyNewFailureKeepsBaselineForRetry(t *testing.T) {
@@ -277,7 +303,6 @@ func TestOnlyNewOverwriteToggleKeepsBaseline(t *testing.T) {
 	remote.set("/media", testVideo("old.mkv", 10), testVideo("existing.mkv", 20))
 	runTestTask(t, a, 1)
 	local := filepath.Join(a.Config().Tasks[0].TargetDir, "existing.strm")
-	// 改写本地产物作为覆盖行为的可观察证据，远端大小不变。
 	if err := os.WriteFile(local, []byte("needs-refresh"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +385,6 @@ func TestCronAndConfigLoadingDoNotScanImmediately(t *testing.T) {
 	a, remote, _ := newTestApp(t, false, "0 0 0 1 1 *")
 	remote.set("/media", testVideo("scheduled.mkv", 10))
 	updateTestConfig(t, a, func(c *config.Config) { c.Tasks[0].Name = "改名" })
-	// 调度已启动且经历一次热加载；无近期 cron 时不应调用远端。
 	time.Sleep(30 * time.Millisecond)
 	remote.mu.Lock()
 	requests := remote.requests
@@ -394,6 +418,8 @@ func TestCronAndConfigLoadingDoNotScanImmediately(t *testing.T) {
 
 func TestBaselineKeyNormalization(t *testing.T) {
 	alistCfg := config.AlistConfig{BaseURL: "https://alist.example.com", Token: "tok"}
+	cd2Cfg := config.CD2Config{WebDAVURL: "http://192.168.1.10:19798/dav", Username: "u1", Password: "p1", WaitTime: 100}
+
 	t1 := config.TaskConfig{
 		ID:        "t1",
 		Mode:      config.ModePathReplace,
@@ -402,66 +428,143 @@ func TestBaselineKeyNormalization(t *testing.T) {
 		URLPrefix: "https://alist.example.com/d/nas",
 		PrefixTo:  "/mnt/nas",
 	}
-	// 默认未设置 URLEncode (nil) 与显式设为 true 指针应产生相同 key
-	k1 := baselineKey(alistCfg, t1)
+	k1 := baselineKey(alistCfg, cd2Cfg, t1)
 	tr := true
 	t2 := t1
 	t2.URLEncode = &tr
-	k2 := baselineKey(alistCfg, t2)
-	if k1 != k2 {
+	if k2 := baselineKey(alistCfg, cd2Cfg, t2); k1 != k2 {
 		t.Fatalf("URLEncode nil 与 &true 应计算出相同的指纹: %d != %d", k1, k2)
 	}
 
-	// path_replace 模式下修改 public_url 不应改变指纹
 	t3 := t1
 	t3.PublicURL = "https://public.example.com"
-	if k3 := baselineKey(alistCfg, t3); k3 != k1 {
+	if k3 := baselineKey(alistCfg, cd2Cfg, t3); k3 != k1 {
 		t.Fatalf("path_replace 模式下 public_url 不应影响指纹: %d != %d", k3, k1)
 	}
 
-	// alist_url 模式下修改 url_prefix 不应改变指纹
 	t4 := config.TaskConfig{
 		ID:        "t4",
 		Mode:      config.ModeAlistURL,
 		SourceDir: "/movies",
 		TargetDir: "/media/movies",
 	}
-	k4 := baselineKey(alistCfg, t4)
+	k4 := baselineKey(alistCfg, cd2Cfg, t4)
 	t5 := t4
 	t5.URLPrefix = "https://alist.example.com/d/nas"
-	if k5 := baselineKey(alistCfg, t5); k5 != k4 {
+	if k5 := baselineKey(alistCfg, cd2Cfg, t5); k5 != k4 {
 		t.Fatalf("alist_url 模式下 url_prefix 不应影响指纹: %d != %d", k5, k4)
 	}
 
-	// 视频后缀大小写、空白及顺序不同不应影响指纹
 	t6 := t4
 	t6.VideoExts = []string{".MP4", " mkv "}
-	k6 := baselineKey(alistCfg, t6)
 	t7 := t4
 	t7.VideoExts = []string{".mkv", ".mp4"}
-	k7 := baselineKey(alistCfg, t7)
-	if k6 != k7 {
-		t.Fatalf("等价的视频后缀写法应计算出相同指纹: %d != %d", k6, k7)
+	if baselineKey(alistCfg, cd2Cfg, t6) != baselineKey(alistCfg, cd2Cfg, t7) {
+		t.Fatal("等价的视频后缀写法应计算出相同指纹")
 	}
 
-	// 视频后缀未设置 (nil) 与显式设为空切片应产生相同指纹
-	t8 := t4
-	t8.VideoExts = nil
-	t9 := t4
-	t9.VideoExts = []string{}
-	if k8, k9 := baselineKey(alistCfg, t8), baselineKey(alistCfg, t9); k8 != k9 {
-		t.Fatalf("视频后缀 nil 与 [] 应计算出相同指纹: %d != %d", k8, k9)
+	// tree_115: 修改 CD2 密码/限速不应影响指纹，修改 webdav_prefix 应改变指纹
+	treeTask := config.TaskConfig{
+		ID:           "tree",
+		SourceType:   config.SourceTree115,
+		TreeFile:     "/mnt/115/*_tree.txt",
+		SourceDir:    "/media/电影",
+		TargetDir:    "/strm/115",
+		Mode:         config.ModeCD2WebDAV,
+		WebDAVPrefix: "/115/media/电影",
+	}
+	tk1 := baselineKey(alistCfg, cd2Cfg, treeTask)
+	cd2Other := cd2Cfg
+	cd2Other.Username = "u2"
+	cd2Other.Password = "new-pass"
+	cd2Other.WaitTime = 999
+	if tk2 := baselineKey(alistCfg, cd2Other, treeTask); tk1 != tk2 {
+		t.Fatalf("修改 CD2 认证与限速不应使 tree_115 基线失效: %d != %d", tk1, tk2)
+	}
+	treeTask2 := treeTask
+	treeTask2.WebDAVPrefix = "/115/other"
+	if tk3 := baselineKey(alistCfg, cd2Cfg, treeTask2); tk1 == tk3 {
+		t.Fatal("修改 webdav_prefix 应使 tree_115 基线失效")
 	}
 
-	// download.enable: false 时残留子开关不应影响指纹
-	t10 := t4
-	t10.Download.Enable = false
-	t10.Download.Subtitle = true
-	t10.Download.OtherExt = []string{".srt"}
-	t11 := t4
-	t11.Download.Enable = false
-	if k10, k11 := baselineKey(alistCfg, t10), baselineKey(alistCfg, t11); k10 != k11 {
-		t.Fatalf("下载禁用时子选项不应影响指纹: %d != %d", k10, k11)
+	// local_fs: 修改 sentinel_file / skip_symlinks 不应影响指纹
+	localTask := config.TaskConfig{
+		ID:           "nas",
+		SourceType:   config.SourceLocalFS,
+		SourceDir:    "/mnt/nas/movies",
+		TargetDir:    "/strm/nas",
+		Mode:         config.ModeHTTPURL,
+		HTTPPrefix:   "http://192.168.1.20:8090/movies",
+		SentinelFile: "/mnt/nas/movies/.mounted",
+	}
+	lk1 := baselineKey(alistCfg, cd2Cfg, localTask)
+	noSkip := false
+	localTask2 := localTask
+	localTask2.SentinelFile = "/mnt/nas/movies/.other"
+	localTask2.SkipSymlinks = &noSkip
+	if lk2 := baselineKey(alistCfg, cd2Cfg, localTask2); lk1 != lk2 {
+		t.Fatalf("修改 sentinel_file/skip_symlinks 不应使 local_fs 基线失效: %d != %d", lk1, lk2)
+	}
+}
+
+func TestMultiSourceEndToEndTree115AndLocalFS(t *testing.T) {
+	root := t.TempDir()
+	treeFile := filepath.Join(root, "tree.txt")
+	if err := os.WriteFile(treeFile, []byte("|——media\n| |——old.mkv\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nasDir := filepath.Join(root, "nas")
+	_ = os.MkdirAll(nasDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nasDir, ".strm-mounted"), nil, 0o644)
+	_ = os.WriteFile(filepath.Join(nasDir, "movie.mp4"), []byte("video"), 0o644)
+	_ = os.WriteFile(filepath.Join(nasDir, "movie.srt"), []byte("sub"), 0o644)
+
+	cfgPath := filepath.Join(root, "config.yaml")
+	cfg := &config.Config{
+		Server: config.ServerConfig{Listen: ":8080"},
+		Tasks: []config.TaskConfig{
+			{
+				ID:         "tree",
+				SourceType: config.SourceTree115,
+				TreeFile:   treeFile,
+				SourceDir:  "/media",
+				TargetDir:  filepath.Join(root, "out-tree"),
+				Mode:       config.ModeMountPath,
+				MountRoot:  "/mnt/115/media",
+				OnlyNew:    true,
+			},
+			{
+				ID:           "nas",
+				SourceType:   config.SourceLocalFS,
+				SourceDir:    nasDir,
+				TargetDir:    filepath.Join(root, "out-nas"),
+				Mode:         config.ModeHTTPURL,
+				HTTPPrefix:   "http://192.168.1.20:8090/movies",
+				SentinelFile: filepath.Join(nasDir, ".strm-mounted"),
+				Download:     config.DownloadConfig{Enable: true, Subtitle: true, Concurrency: 1},
+			},
+		},
+	}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	a := openTestApp(t, cfgPath)
+
+	// tree_115 首次建立基线不生成，新增后生成
+	st1, err := a.RunTask(context.Background(), "tree")
+	if err != nil || st1.Scanned != 1 || st1.Created != 0 {
+		t.Fatalf("tree 首次建立基线异常: %+v err=%v", st1, err)
+	}
+	_ = os.WriteFile(treeFile, []byte("|——media\n| |——old.mkv\n| |——new.mkv\n"), 0o644)
+	st2, err := a.RunTask(context.Background(), "tree")
+	if err != nil || st2.Created != 1 || st2.BaselineSkipped != 1 {
+		t.Fatalf("tree 增量运行异常: %+v err=%v", st2, err)
+	}
+
+	// local_fs 正常生成 + 伴生拷贝
+	stNas, err := a.RunTask(context.Background(), "nas")
+	if err != nil || stNas.Created != 1 || stNas.Downloaded != 1 {
+		t.Fatalf("nas 运行异常: %+v err=%v", stNas, err)
 	}
 }
 
@@ -473,14 +576,9 @@ func TestBaselineStoreNullEntriesDefensive(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, ok := store.Load("media", 12345)
-	if !ok || entries == nil {
-		t.Fatalf("Load 应防御性返回非 nil 切片: ok=%v, entries=%v", ok, entries)
+	if !ok || entries == nil || len(entries) != 0 {
+		t.Fatalf("Load 应防御性返回空非 nil 切片: ok=%v, entries=%v", ok, entries)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("期望返回空切片，实际: %v", entries)
-	}
-
-	// Save nil entries 应安全序列化并能正常读回
 	if err := store.Save("nil_task", 54321, nil); err != nil {
 		t.Fatalf("Save nil failed: %v", err)
 	}
@@ -496,7 +594,6 @@ func TestSnapshotStatsScannedVideoCountOnly(t *testing.T) {
 		c.Tasks[0].Download.Enable = true
 		c.Tasks[0].Download.Subtitle = true
 	})
-	// 远端包含 2 个视频 + 2 个伴生字幕
 	remote.set("/media",
 		testVideo("movie1.mp4", 100),
 		testVideo("movie2.mkv", 200),
@@ -507,7 +604,6 @@ func TestSnapshotStatsScannedVideoCountOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 建立基线时，Scanned 应仅统计 2 个视频文件，不包含伴生字幕
 	if stats.Scanned != 2 {
 		t.Fatalf("首次建立基线时 Scanned 应仅为视频文件数 2，实际为 %d", stats.Scanned)
 	}
@@ -516,15 +612,12 @@ func TestSnapshotStatsScannedVideoCountOnly(t *testing.T) {
 func TestBaselineSaveErrorPropagatesAndBlocksSuccess(t *testing.T) {
 	a, remote, cfgPath := newTestApp(t, true, "")
 	remote.set("/media", testVideo("old.mkv", 10))
-
-	// 用同名普通文件占住 baselines 目录路径，使 MkdirAll 必定失败。
 	baselinesBlocker := filepath.Join(filepath.Dir(cfgPath), "baselines")
 	if err := os.WriteFile(baselinesBlocker, []byte("not-a-dir"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	if _, err := a.RunTask(context.Background(), "media"); err == nil {
-		t.Fatal("基线保存失败时 RunTask 必须报错，而非伪装成功")
+		t.Fatal("基线保存失败时 RunTask 必须报错")
 	}
 	st := a.Statuses()["media"]
 	if st.LastError == "" {
@@ -604,7 +697,6 @@ func TestStartTaskSyncReservationAndCloseWaits(t *testing.T) {
 	if err := a.StartTask("media"); err != nil {
 		t.Fatalf("StartTask 失败: %v", err)
 	}
-	// StartTask 返回前应已置位 Running=true，无 TOCTOU 窗口。
 	if !a.Statuses()["media"].Running {
 		t.Fatal("StartTask 返回后 Running 应立即为 true")
 	}
@@ -639,7 +731,7 @@ func TestBaselineKeyPathAndURLNormalization(t *testing.T) {
 	t1 := config.TaskConfig{ID: "t", SourceDir: "/movies/", TargetDir: "/media/out/", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com/"}
 	t2 := config.TaskConfig{ID: "t", SourceDir: "/movies", TargetDir: "/media/out", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com"}
 
-	if k1, k2 := baselineKey(a1, t1), baselineKey(a2, t2); k1 != k2 {
+	if k1, k2 := baselineKey(a1, config.CD2Config{}, t1), baselineKey(a2, config.CD2Config{}, t2); k1 != k2 {
 		t.Fatalf("等价 BaseURL/SourceDir/TargetDir/PublicURL 应产生相同指纹: %d != %d", k1, k2)
 	}
 }

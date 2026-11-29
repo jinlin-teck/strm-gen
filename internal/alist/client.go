@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -100,7 +101,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, o
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return false, err
+		return false, sanitizeClientErr(err)
 	}
 	req.Header.Set("Authorization", c.token)
 	if body != nil {
@@ -115,7 +116,7 @@ func (c *Client) doOnce(ctx context.Context, method, path string, body []byte, o
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		return true, err // 网络错误（连接重置、DNS 抖动等）可重试
+		return true, sanitizeClientErr(err) // 网络错误（连接重置、DNS 抖动等）可重试
 	}
 	defer resp.Body.Close()
 
@@ -192,6 +193,19 @@ func truncate(b []byte, n int) string {
 		return string(b[:n]) + "..."
 	}
 	return string(b)
+}
+
+func sanitizeClientErr(err error) error {
+	if ue, ok := err.(*url.Error); ok {
+		if u, pErr := url.Parse(ue.URL); pErr == nil && (u.User != nil || u.RawQuery != "") {
+			if u.User != nil {
+				u.User = url.User("***")
+			}
+			u.RawQuery = ""
+			return &url.Error{Op: ue.Op, URL: u.String(), Err: ue.Err}
+		}
+	}
+	return err
 }
 
 // FsItem 是 /api/fs/list 返回的单个对象。

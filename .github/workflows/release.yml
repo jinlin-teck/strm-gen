@@ -41,10 +41,10 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           VERSION=${GITHUB_REF_NAME#v}
-          CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -ldflags="-s -w" -o openlist-strm .
-          tar czf openlist-strm_${VERSION}_linux_${GOARCH}.tar.gz openlist-strm config.example.yaml
+          CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -ldflags="-s -w" -o strm-gen .
+          tar czf strm-gen_${VERSION}_linux_${GOARCH}.tar.gz strm-gen config.example.yaml
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
-          files: openlist-strm_*.tar.gz
+          files: strm-gen_*.tar.gz

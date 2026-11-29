@@ -1,7 +1,9 @@
 # 本地配置（含令牌，勿提交）
 config.yaml
+.env
 
 # 构建产物
+strm-gen
 openlist-strm
 dist/
 
@@ -17,6 +19,7 @@ watch-snapshots/
 
 # 本地部署脚本（含 Portainer API Key，勿提交）
 install-local.sh
+install-local.compose.yml
 
 # AI 代理约定文件（本地专用，勿提交）
 AGENTS.md

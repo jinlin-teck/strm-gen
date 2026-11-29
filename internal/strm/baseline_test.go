@@ -11,12 +11,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
-	"openlist-strm/internal/alist"
-	"openlist-strm/internal/config"
+	"strm-gen/internal/alist"
+	"strm-gen/internal/config"
+	"strm-gen/internal/source"
 )
 
 func TestRunBaselineFilteringAndSyncDelete(t *testing.T) {
+	hc := &http.Client{Timeout: 10 * time.Second}
 	for _, tc := range []struct {
 		name                           string
 		onlyNew, video, subtitle, fail bool
@@ -56,7 +59,6 @@ func TestRunBaselineFilteringAndSyncDelete(t *testing.T) {
 					}
 					data = map[string]any{"content": items}
 				default:
-					// 基线内且本地不存在的字幕不应发起下载。
 					http.NotFound(w, req)
 					return
 				}
@@ -71,9 +73,10 @@ func TestRunBaselineFilteringAndSyncDelete(t *testing.T) {
 				t.Fatal(err)
 			}
 			var logs bytes.Buffer
-			runner := New(alist.New(server.URL, "测试占位", 0, "test-ua"))
-			stats, entries, err := runner.Run(context.Background(), task,
-				[]string{"/movies/old.mp4:100", "/movies/old.srt:8"}, slog.New(slog.NewTextHandler(&logs, nil)))
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			src := source.NewOpenListSource(alist.New(server.URL, "测试占位", 0, "test-ua"), hc, task, logger)
+			stats, entries, err := New().Run(context.Background(), src, task,
+				[]string{"/movies/old.mp4:100", "/movies/old.srt:8"}, logger)
 			if err != nil || stats.Created != 0 || stats.Downloaded != 0 || stats.BaselineSkipped != tc.wantSkipped || stats.Deleted != tc.wantDeleted {
 				t.Fatalf("基线过滤或同步删除错误: stats=%+v err=%v logs=%s", stats, err, logs.String())
 			}

@@ -1,4 +1,4 @@
-module openlist-strm
+module strm-gen
 
 go 1.24
 
