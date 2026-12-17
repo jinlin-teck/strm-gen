@@ -20,7 +20,7 @@
 | --- | --- | --- | --- | --- |
 | **数据源 A** | `openlist` | 保留原 OpenList/Alist API 扫描（默认） | `alist_url` / `alist_path` / `path_replace` | 115 日常追更小目录、其它网盘、需要 302 签名直链 |
 | **数据源 B** | `tree_115` | 流式解析 115 导出的目录树 `.txt`（UTF-16LE/BE/UTF-8，支持 glob 自动选最新） | `cd2_webdav`（`http://.../dav/...`）或 `mount_path`（`/mnt/115/...`） | 115 几万级冷存量库铺底、扫描阶段零 API 请求；走 WebDAV HTTP 摆脱 CD2 重启掉挂载 |
-| **数据源 C** | `local_fs` | 扫描本地挂载的 NFS/SMB 目录（含哨兵校验与防循环软链） | `http_url`（局域网静态 HTTP 直链）或 `local_path` | 局域网 NAS 资源：`.strm` + NFO/海报落本地 SSD，Emby 浏览零唤醒，播放时按需 HTTP 拉流 |
+| **数据源 C** | `local_fs` | 扫描本地路径（含 NFS/SMB 挂载；自动识别挂载类型，含哨兵校验、防循环软链、远程挂载并发 stat 与失效中止） | `http_url`（局域网静态 HTTP 直链）或 `local_path` | 局域网 NAS 资源：`.strm` + NFO/海报落本地 SSD，Emby 浏览零唤醒，播放时按需 HTTP 拉流 |
 
 ## 快速开始
 

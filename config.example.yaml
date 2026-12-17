@@ -113,7 +113,7 @@ tasks:
     enabled: true
     source_type: "local_fs"
     cron: "0 0 4 * * 0"              # 每周日凌晨 4 点扫一次，尽量减少机械硬盘唤醒
-    source_dir: "/mnt/nas/movies"    # 宿主机 NFS/SMB 挂载点
+    source_dir: "/mnt/nas/movies"    # 本地路径（宿主机 NFS/SMB 挂载点；后端自动识别挂载类型并优化扫描）
     target_dir: "/opt/appdata/emby/strm/NAS电影"
     mode: "http_url"                 # http_url | local_path
     # 将 source_dir 替换为 NAS 提供的局域网静态 HTTP 服务地址（Nginx/Caddy，需支持 Range）

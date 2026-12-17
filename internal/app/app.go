@@ -747,8 +747,12 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 		if dir == "" || !filepath.IsAbs(dir) {
 			return nil, fmt.Errorf("source_dir 必须为本地绝对路径")
 		}
+		mount := source.DetectMountInfo(dir)
 		fi, err := os.Stat(dir)
 		if err != nil {
+			if source.IsRemoteStaleError(mount.Remote, err) {
+				return nil, fmt.Errorf("网络挂载 %s 已失效: %w", dir, err)
+			}
 			return nil, fmt.Errorf("源目录 %s 不存在或不可读: %w", dir, err)
 		}
 		if !fi.IsDir() {
@@ -756,14 +760,22 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 		}
 		ents, err := os.ReadDir(dir)
 		if err != nil {
+			if source.IsRemoteStaleError(mount.Remote, err) {
+				return nil, fmt.Errorf("网络挂载 %s 已失效: %w", dir, err)
+			}
 			return nil, fmt.Errorf("读取目录 %s 失败: %w", dir, err)
 		}
 		details := map[string]any{
 			"top_entries":         len(ents),
 			"sentinel_configured": false,
+			"mount_type":          string(mount.Kind),
+			"mount_remote":        mount.Remote,
 		}
 		if sf := strings.TrimSpace(req.SentinelFile); sf != "" {
 			if _, err := os.Stat(sf); err != nil {
+				if source.IsRemoteStaleError(mount.Remote, err) {
+					return nil, fmt.Errorf("网络挂载 %s 已失效（哨兵 %s）: %w", dir, sf, err)
+				}
 				return nil, fmt.Errorf("哨兵文件缺失 (%s)，疑似挂载未就绪: %w", sf, err)
 			}
 			details["sentinel_configured"] = true
@@ -773,7 +785,7 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 		}
 		return &SourceTestResult{
 			Status:  "ok",
-			Message: fmt.Sprintf("目录可读，一级条目 %d 个", len(ents)),
+			Message: fmt.Sprintf("目录可读，一级条目 %d 个，挂载类型：%s", len(ents), mount.String()),
 			Details: details,
 		}, nil
 
