@@ -435,3 +435,155 @@ func jsonStr(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestDisabledModeBlocksAnonymousCredentialChanges(t *testing.T) {
+	srv, _, a := newTestServerWithAuth(t)
+	h := srv.Handler()
+
+	wSkip := doReq(h, http.MethodPost, "/api/auth/setup", `{"disable":true,"setup_token":"`+testSetupToken+`"}`, nil, nil)
+	if wSkip.Code != http.StatusOK {
+		t.Fatalf("跳过认证初始化失败: %d %s", wSkip.Code, wSkip.Body.String())
+	}
+
+	ws := doReq(h, http.MethodGet, "/api/auth/status", "", nil, nil)
+	var st map[string]any
+	_ = json.Unmarshal(ws.Body.Bytes(), &st)
+	if st["disabled_mode"] != true || st["setup_token_required"] != true {
+		t.Fatalf("免认证模式状态字段异常: %s", ws.Body.String())
+	}
+
+	// 匿名请求不得植入密码、设置 API Key 或切换认证开关
+	if w := doReq(h, http.MethodPost, "/api/auth/password", `{"username":"attacker","new_password":"injected-password"}`, nil, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("免认证模式匿名改密应返回 403，实际 %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(h, http.MethodPut, "/api/auth/settings", `{"api_key":"sgk_injected"}`, nil, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("免认证模式匿名设置 API Key 应返回 403，实际 %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(h, http.MethodPut, "/api/auth/settings", `{"session_hours":24}`, nil, nil); w.Code != http.StatusForbidden {
+		t.Fatalf("免认证模式匿名修改会话时长应返回 403，实际 %d %s", w.Code, w.Body.String())
+	}
+	if a.Config().Server.Auth.PasswordHash != "" || a.Config().Server.Auth.APIKey != "" || (a.Config().Server.Auth.Enabled == nil || *a.Config().Server.Auth.Enabled) {
+		t.Fatalf("匿名请求不应修改认证配置: %+v", a.Config().Server.Auth)
+	}
+
+	// 携带正确初始化令牌时允许变更，且后续可重新启用认证并登录
+	hdr := map[string]string{"X-Setup-Token": testSetupToken}
+	if w := doReq(h, http.MethodPost, "/api/auth/password", `{"username":"admin","new_password":"new-password-1"}`, nil, hdr); w.Code != http.StatusOK {
+		t.Fatalf("携带初始化令牌改密应成功: %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(h, http.MethodPut, "/api/auth/settings", `{"enabled":true,"api_key":"sgk_setup_key"}`, nil, hdr); w.Code != http.StatusOK {
+		t.Fatalf("携带初始化令牌启用认证应成功: %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(h, http.MethodPost, "/api/auth/login", `{"username":"admin","password":"new-password-1"}`, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("启用认证后新密码应可登录: %d %s", w.Code, w.Body.String())
+	}
+	if w := doReq(h, http.MethodGet, "/api/tasks", "", nil, map[string]string{"Authorization": "Bearer sgk_setup_key"}); w.Code != http.StatusOK {
+		t.Fatalf("新 API Key 应可鉴权: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSetupTokenRateLimitedAndLengthChecked(t *testing.T) {
+	t.Run("过短令牌被拒绝", func(t *testing.T) {
+		_, _, a := newTestServerWithAuth(t)
+		t.Setenv("STRM_GEN_SETUP_TOKEN", "short-token")
+		srv := New(a)
+		ws := doReq(srv.Handler(), http.MethodGet, "/api/auth/status", "", nil, nil)
+		if !strings.Contains(ws.Body.String(), `"setup_token_too_short":true`) || !strings.Contains(ws.Body.String(), `"setup_token_configured":false`) {
+			t.Fatalf("过短令牌状态字段异常: %s", ws.Body.String())
+		}
+		w := doReq(srv.Handler(), http.MethodPost, "/api/auth/setup", `{"disable":true,"setup_token":"short-token"}`, nil, nil)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("过短初始化令牌不得用于初始化，实际 %d %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("错误令牌触发限流", func(t *testing.T) {
+		srv, _, _ := newTestServerWithAuth(t)
+		h := srv.Handler()
+		for i := 0; i < 10; i++ {
+			w := doReq(h, http.MethodPost, "/api/auth/setup", `{"disable":true,"setup_token":"wrong-token"}`, nil, nil)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("第 %d 次错误令牌应返回 403，实际 %d", i+1, w.Code)
+			}
+		}
+		w := doReq(h, http.MethodPost, "/api/auth/setup", `{"disable":true,"setup_token":"wrong-token"}`, nil, nil)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("连续错误令牌应触发限流 429，实际 %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestClientIPTrustedProxy(t *testing.T) {
+	srv, _, _ := newTestServerWithAuth(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	req.RemoteAddr = "192.168.1.50:1234"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := srv.clientIP(req); got != "192.168.1.50" {
+		t.Fatalf("未配置可信代理时不应采信 X-Forwarded-For: %q", got)
+	}
+
+	srv.envAuth.trustedProxies = parseTrustedProxies("127.0.0.1,10.0.0.0/8")
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.1.2.3")
+	if got := srv.clientIP(req); got != "203.0.113.9" {
+		t.Fatalf("可信代理应取最右侧非代理 IP: %q", got)
+	}
+
+	req.RemoteAddr = "10.1.2.3:4321"
+	req.Header.Del("X-Forwarded-For")
+	req.Header.Set("X-Real-IP", "198.51.100.7")
+	if got := srv.clientIP(req); got != "198.51.100.7" {
+		t.Fatalf("可信代理应回退 X-Real-IP: %q", got)
+	}
+
+	req.RemoteAddr = "192.168.1.50:1234"
+	req.Header.Set("X-Real-IP", "198.51.100.7")
+	if got := srv.clientIP(req); got != "192.168.1.50" {
+		t.Fatalf("不可信来源不得使用 X-Real-IP: %q", got)
+	}
+
+	// IPv4-mapped IPv6 CIDR 需要规范化为等价 IPv4 前缀才能匹配 Unmap 后的对端地址
+	srv.envAuth.trustedProxies = parseTrustedProxies("::ffff:192.168.1.0/120")
+	req.RemoteAddr = "[::ffff:192.168.1.5]:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.8")
+	if got := srv.clientIP(req); got != "198.51.100.8" {
+		t.Fatalf("IPv4-mapped CIDR 应识别可信代理并取 XFF: %q", got)
+	}
+}
+
+func TestPasswordChangeIssuesEphemeralCookie(t *testing.T) {
+	srv, _, _ := newTestServerWithAuth(t)
+	h := srv.Handler()
+	setup := doReq(h, http.MethodPost, "/api/auth/setup", `{"password":"old-password","setup_token":"`+testSetupToken+`"}`, nil, nil)
+	if setup.Code != http.StatusOK {
+		t.Fatalf("初始化失败: %d %s", setup.Code, setup.Body.String())
+	}
+	// 先把 session_hours 调大，确保服务端确实按会话级 Cookie 的 ≤12h 上限裁剪 TTL
+	if wCfg := doReq(h, http.MethodPut, "/api/auth/settings", `{"session_hours":168}`, setup.Result().Cookies(), nil); wCfg.Code != http.StatusOK {
+		t.Fatalf("设置会话时长失败: %d %s", wCfg.Code, wCfg.Body.String())
+	}
+	before := time.Now()
+	w := doReq(h, http.MethodPost, "/api/auth/password", `{"current_password":"old-password","new_password":"new-password"}`, setup.Result().Cookies(), nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("改密失败: %d %s", w.Code, w.Body.String())
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || sessionCookie.MaxAge != 0 {
+		t.Fatalf("改密后应签发会话级 Cookie（MaxAge=0，≤12h），实际 %+v", sessionCookie)
+	}
+	exp, ok := srv.sessions.ExpiresAt(sessionCookie.Value)
+	if !ok {
+		t.Fatal("改密后会话应存在于会话表")
+	}
+	if maxExp := before.Add(12*time.Hour + time.Minute); exp.After(maxExp) {
+		t.Fatalf("改密后会话 TTL 应不超过 12 小时，expiresAt=%v", exp)
+	}
+	if wCheck := doReq(h, http.MethodGet, "/api/tasks", "", []*http.Cookie{sessionCookie}, nil); wCheck.Code != http.StatusOK {
+		t.Fatalf("改密后的会话应可访问受保护接口: %d", wCheck.Code)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -18,20 +19,25 @@ import (
 const (
 	sessionCookieName  = "strm_gen_session"
 	ephemeralSessionHR = 12
+	// minSetupTokenLen 限制首次引导令牌的最小长度，避免短令牌被暴力猜测。
+	minSetupTokenLen = 16
 )
 
 var (
 	errAlreadySetup   = errors.New("已完成初始化设置，请使用登录或安全设置接口")
 	errSkipNotAllowed = errors.New("当前配置不允许跳过认证初始化")
+	errAuthDisabled   = errors.New("登录认证已关闭，无法修改管理员凭据或 API Key")
 )
 
 type envAuthConfig struct {
-	disabled    bool
-	username    string
-	hasPassword bool
-	rawPassword string
-	apiKey      string
-	setupToken  string
+	disabled           bool
+	username           string
+	hasPassword        bool
+	rawPassword        string
+	apiKey             string
+	setupToken         string
+	setupTokenTooShort bool
+	trustedProxies     []netip.Prefix
 }
 
 func loadEnvAuth() envAuthConfig {
@@ -39,14 +45,45 @@ func loadEnvAuth() envAuthConfig {
 	username := strings.TrimSpace(os.Getenv("STRM_GEN_AUTH_USERNAME"))
 	rawPass := os.Getenv("STRM_GEN_AUTH_PASSWORD")
 	apiKey := strings.TrimSpace(os.Getenv("STRM_GEN_API_KEY"))
+	setupToken := strings.TrimSpace(os.Getenv("STRM_GEN_SETUP_TOKEN"))
 	return envAuthConfig{
-		disabled:    disabled,
-		username:    username,
-		hasPassword: rawPass != "",
-		rawPassword: rawPass,
-		apiKey:      apiKey,
-		setupToken:  strings.TrimSpace(os.Getenv("STRM_GEN_SETUP_TOKEN")),
+		disabled:           disabled,
+		username:           username,
+		hasPassword:        rawPass != "",
+		rawPassword:        rawPass,
+		apiKey:             apiKey,
+		setupToken:         setupToken,
+		setupTokenTooShort: setupToken != "" && len(setupToken) < minSetupTokenLen,
+		trustedProxies:     parseTrustedProxies(os.Getenv("STRM_GEN_TRUSTED_PROXIES")),
 	}
+}
+
+// parseTrustedProxies 解析逗号分隔的可信反向代理地址或 CIDR（如 127.0.0.1,10.0.0.0/8）。
+// 未配置时不信任任何转发头，避免伪造 X-Forwarded-For 绕过登录限流。
+func parseTrustedProxies(raw string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			if p, err := netip.ParsePrefix(part); err == nil {
+				// isTrustedProxy 会比较 Unmap() 后的地址，CIDR 也需规范化为等价 IPv4 前缀，
+				// 否则 ::ffff:192.168.1.0/120 这类 IPv4-mapped 前缀永远匹配不上。
+				if addr := p.Addr(); addr.Is4In6() && p.Bits() >= 96 {
+					p = netip.PrefixFrom(addr.Unmap(), p.Bits()-96)
+				}
+				out = append(out, p.Masked())
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(part); err == nil {
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return out
 }
 
 func parseBoolEnv(v string) bool {
@@ -61,6 +98,7 @@ func parseBoolEnv(v string) bool {
 type effectiveAuth struct {
 	revision       uint64
 	enabled        bool
+	disabledMode   bool // 认证被显式关闭（config.enabled=false），而非无密码初始化阶段
 	setupRequired  bool
 	allowSkipSetup bool
 	envAuthManaged bool
@@ -110,17 +148,51 @@ func (s *Server) authStateLocked() effectiveAuth {
 	switch {
 	case s.envAuth.disabled:
 		// 显式关闭认证的环境变量优先。
+		st.disabledMode = true
 	case s.envAuth.hasPassword:
 		st.envPassword = s.envAuth.rawPassword
 		st.passwordHash = ""
 		st.hasPassword = true
 	case cfg.Enabled != nil && !*cfg.Enabled:
 		st.enabled = false
+		st.disabledMode = true
 	case !st.hasPassword:
 		st.setupRequired = true
 		st.allowSkipSetup = cfg.Enabled == nil
 	}
 	return st
+}
+
+// canManageCredentials 判断当前请求是否可修改管理员凭据或 API Key。
+// 免认证模式下所有请求都会被 isRequestAuthenticated 视为已认证，因此显式关闭认证时
+// 必须提供初始化令牌（X-Setup-Token 请求头，且环境变量已配置足够长的 STRM_GEN_SETUP_TOKEN）
+// 才能修改凭据/API Key/认证策略，防止匿名植入凭据或锁定管理员。
+func (s *Server) canManageCredentials(r *http.Request, st effectiveAuth) bool {
+	if !st.disabledMode {
+		return true
+	}
+	if s.envAuth.setupToken == "" || s.envAuth.setupTokenTooShort {
+		return false
+	}
+	return verifySetupToken(r, s.envAuth.setupToken)
+}
+
+// verifySetupToken 从请求头 X-Setup-Token 读取初始化令牌（避免混入 JSON 请求体影响现有客户端）。
+func verifySetupToken(r *http.Request, expected string) bool {
+	got := strings.TrimSpace(r.Header.Get("X-Setup-Token"))
+	return got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// rejectCredentialChange 在免认证模式下拒绝无有效 X-Setup-Token 的凭据变更请求，
+// 并通过登录限流器对失败的令牌尝试计数，防止暴力猜测初始化令牌。
+func (s *Server) rejectCredentialChange(w http.ResponseWriter, r *http.Request) {
+	ip, result, ok := s.throttleAuthRequest(w, r, "初始化令牌校验失败次数过多")
+	if !ok {
+		return
+	}
+	*result = auth.LoginFailed
+	s.finishThrottle(ip, result)
+	writeError(w, http.StatusForbidden, errAuthDisabled.Error())
 }
 
 func (s *Server) requestAuthState(r *http.Request) (effectiveAuth, bool) {
@@ -215,15 +287,53 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range s.envAuth.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// clientIP 返回用于登录限流的客户端 IP。仅当直连对端属于 STRM_GEN_TRUSTED_PROXIES
+// 时才解析 X-Forwarded-For / X-Real-IP，避免客户端伪造转发头绕过限流。
+func (s *Server) clientIP(r *http.Request) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(remote)
 	if err == nil && host != "" {
-		return host
+		remote = host
 	}
-	if r.RemoteAddr != "" {
-		return r.RemoteAddr
+	addr, err := netip.ParseAddr(strings.Trim(remote, "[]"))
+	if err != nil || !s.isTrustedProxy(addr) {
+		if remote == "" {
+			return "unknown"
+		}
+		return remote
 	}
-	return "unknown"
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			v := strings.TrimSpace(parts[i])
+			if h, _, err := net.SplitHostPort(v); err == nil {
+				v = h
+			}
+			a, err := netip.ParseAddr(strings.Trim(v, "[]"))
+			if err != nil {
+				continue
+			}
+			if !s.isTrustedProxy(a) {
+				return a.Unmap().String()
+			}
+		}
+	}
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+		if a, err := netip.ParseAddr(strings.Trim(xrip, "[]")); err == nil && !s.isTrustedProxy(a) {
+			return a.Unmap().String()
+		}
+	}
+	return remote
 }
 
 // --- handlers ---
@@ -232,6 +342,7 @@ func (s *Server) getAuthStatus(w http.ResponseWriter, r *http.Request) {
 	st, authed := s.requestAuthState(r)
 	// 未登录且不处于首次引导期时，仅返回登录页必要字段，避免匿名枚举管理员用户名或 API Key 存在性。
 	if !authed && !st.setupRequired {
+		// 该分支仅在已启用认证且未登录时到达，因此不返回 disabled_mode 等内部模式标志。
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":          st.enabled,
 			"setup_required":   false,
@@ -242,9 +353,12 @@ func (s *Server) getAuthStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"enabled":                st.enabled,
+		"disabled_mode":          st.disabledMode,
 		"setup_required":         st.setupRequired,
 		"allow_skip_setup":       st.allowSkipSetup,
-		"setup_token_configured": st.setupRequired && s.envAuth.setupToken != "",
+		"setup_token_required":   st.disabledMode && s.envAuth.setupToken != "" && !s.envAuth.setupTokenTooShort,
+		"setup_token_configured": st.setupRequired && s.envAuth.setupToken != "" && !s.envAuth.setupTokenTooShort,
+		"setup_token_too_short":  st.setupRequired && s.envAuth.setupTokenTooShort,
 		"authenticated":          authed,
 		"username":               st.username,
 		"env_managed":            st.envManaged,
@@ -262,6 +376,35 @@ type setupAuthReq struct {
 	Username   string `json:"username"`
 	Password   string `json:"password"`
 	SetupToken string `json:"setup_token"`
+}
+
+// authThrottle 以与登录相同的滑动窗口限流与并发槽保护易被暴力猜测的认证接口。
+// 返回的 release 必须在处理结束时调用；allowed 为 false 时表示已拒绝并写入响应。
+func (s *Server) throttleAuthRequest(w http.ResponseWriter, r *http.Request, failMsg string) (ip string, result *auth.LoginResult, ok bool) {
+	ip = s.clientIP(r)
+	if allowed, wait := s.limiter.TryBegin(ip); !allowed {
+		sec := max(int(wait.Seconds()), 1)
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", sec))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("%s，请 %d 秒后重试", failMsg, sec))
+		return ip, nil, false
+	}
+	res := auth.LoginCanceled
+	select {
+	case s.loginSem <- struct{}{}:
+	case <-r.Context().Done():
+		s.limiter.End(ip, auth.LoginCanceled)
+		return ip, nil, false
+	}
+	return ip, &res, true
+}
+
+// finishThrottle 释放并发槽并更新限流结果。
+func (s *Server) finishThrottle(ip string, result *auth.LoginResult) {
+	if result == nil {
+		return
+	}
+	<-s.loginSem
+	s.limiter.End(ip, *result)
 }
 
 func (s *Server) postAuthSetup(w http.ResponseWriter, r *http.Request) {
@@ -289,10 +432,33 @@ func (s *Server) postAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "请先通过环境变量 STRM_GEN_SETUP_TOKEN 配置初始化令牌")
 		return
 	}
+	if s.envAuth.setupTokenTooShort {
+		writeError(w, http.StatusForbidden, fmt.Sprintf("STRM_GEN_SETUP_TOKEN 长度至少为 %d 位", minSetupTokenLen))
+		return
+	}
+	ip, result, ok := s.throttleAuthRequest(w, r, "初始化令牌校验失败次数过多")
+	if !ok {
+		return
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.finishThrottle(ip, result)
+		}
+	}
+	defer release()
+	if r.Context().Err() != nil {
+		return
+	}
 	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.SetupToken)), []byte(s.envAuth.setupToken)) != 1 {
+		*result = auth.LoginFailed
 		writeError(w, http.StatusForbidden, "初始化令牌不正确")
 		return
 	}
+	*result = auth.LoginSucceeded
+	// 令牌校验完成后立即释放并发槽，避免后续 PBKDF2 与落盘长时间占用登录并发容量。
+	release()
 
 	if req.Disable {
 		if !st.allowSkipSetup {
@@ -402,12 +568,9 @@ func (s *Server) postAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if ok, wait := s.limiter.TryBegin(ip); !ok {
-		sec := int(wait.Seconds())
-		if sec < 1 {
-			sec = 1
-		}
+		sec := max(int(wait.Seconds()), 1)
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", sec))
 		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("登录失败次数过多，请 %d 秒后重试", sec))
 		return
@@ -499,6 +662,11 @@ func (s *Server) postAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "当前认证凭据由环境变量托管，无法通过 WebUI 修改")
 		return
 	}
+	if !s.canManageCredentials(r, st) {
+		// 免认证模式下所有请求都被视为已认证，拒绝无初始化令牌的匿名凭据变更。
+		s.rejectCredentialChange(w, r)
+		return
+	}
 	var req updatePasswordReq
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
@@ -555,12 +723,14 @@ func (s *Server) postAuthPassword(w http.ResponseWriter, r *http.Request) {
 	s.revokeSessionsLocked()
 	updated := s.authStateLocked()
 	if updated.enabled {
-		token, err := s.sessions.Create(newUser, time.Duration(updated.sessionHours)*time.Hour)
+		// 改密页不提供「保持登录」选项，按登录未勾选 remember 的语义签发会话级 Cookie（≤12 小时）。
+		ttlHours := min(updated.sessionHours, ephemeralSessionHR)
+		token, err := s.sessions.Create(newUser, time.Duration(ttlHours)*time.Hour)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		s.setSessionCookie(w, r, token, updated.sessionHours*3600)
+		s.setSessionCookie(w, r, token, 0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":   "ok",
@@ -599,6 +769,11 @@ func (s *Server) putAuthSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if st.disabledMode && (req.Enabled != nil || req.APIKey != nil || req.SessionHours != nil) && !s.canManageCredentials(r, st) {
+		// 免认证模式下所有请求都被视为已认证，禁止匿名修改认证策略、会话时长或 API Key。
+		s.rejectCredentialChange(w, r)
+		return
+	}
 	if req.Enabled != nil {
 		if st.envAuthManaged {
 			writeError(w, http.StatusBadRequest, "认证开关当前由环境变量托管")

@@ -96,6 +96,22 @@ func (m *SessionManager) Validate(token string) (string, bool) {
 	return ent.username, true
 }
 
+// ExpiresAt 返回指定会话令牌的过期时间；令牌不存在或为空时返回零值与 false。
+// 供上层测试与诊断使用，不延长会话有效期。
+func (m *SessionManager) ExpiresAt(token string) (time.Time, bool) {
+	if token == "" {
+		return time.Time{}, false
+	}
+	sum := sha256.Sum256([]byte(token))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ent, ok := m.sessions[sum]
+	if !ok {
+		return time.Time{}, false
+	}
+	return ent.expiresAt, true
+}
+
 // Delete 注销指定会话令牌。
 func (m *SessionManager) Delete(token string) {
 	if token == "" {

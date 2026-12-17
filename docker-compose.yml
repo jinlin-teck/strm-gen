@@ -9,7 +9,9 @@ services:
       - "8080:8080"
     environment:
       TZ: Asia/Shanghai   # cron 定时按此时区执行
-      STRM_GEN_SETUP_TOKEN: ${STRM_GEN_SETUP_TOKEN:-}  # 首次引导令牌，从 .env 注入
+      STRM_GEN_SETUP_TOKEN: ${STRM_GEN_SETUP_TOKEN:-}  # 首次引导令牌（至少 16 位），从 .env 注入
+      # 可选：位于反向代理后时，仅信任这些代理转发的 X-Forwarded-For / X-Real-IP（留空=不信任，安全中性）
+      STRM_GEN_TRUSTED_PROXIES: ${STRM_GEN_TRUSTED_PROXIES:-}
       # 可选：通过环境变量托管 WebUI 登录认证（不写入 config.yaml）
       # STRM_GEN_AUTH_USERNAME: admin
       # STRM_GEN_AUTH_PASSWORD: change-me

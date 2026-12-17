@@ -427,6 +427,7 @@ func newTreeTextReader(r io.Reader) (io.Reader, error) {
 		src:       br,
 		bigEndian: enc == encUTF16BE,
 		rawBuf:    make([]byte, 0, 16*1024),
+		readBuf:   make([]byte, 16*1024),
 	}, nil
 }
 
@@ -435,24 +436,33 @@ type utf16StreamReader struct {
 	bigEndian bool
 	rawBuf    []byte
 	utf8Buf   []byte
+	utf8Off   int
+	u16Buf    []uint16
+	readBuf   []byte
 	eof       bool
 }
 
 func (r *utf16StreamReader) Read(p []byte) (int, error) {
-	if len(r.utf8Buf) > 0 {
-		n := copy(p, r.utf8Buf)
-		r.utf8Buf = r.utf8Buf[n:]
+	if r.utf8Off < len(r.utf8Buf) {
+		n := copy(p, r.utf8Buf[r.utf8Off:])
+		r.utf8Off += n
+		if r.utf8Off >= len(r.utf8Buf) {
+			r.utf8Buf = r.utf8Buf[:0]
+			r.utf8Off = 0
+		}
 		return n, nil
 	}
 	if r.eof {
 		return 0, io.EOF
 	}
+	if r.readBuf == nil {
+		r.readBuf = make([]byte, 16*1024)
+	}
 
-	tmp := make([]byte, 16*1024)
-	for len(r.utf8Buf) == 0 {
-		nr, err := r.src.Read(tmp)
+	for r.utf8Off >= len(r.utf8Buf) {
+		nr, err := r.src.Read(r.readBuf)
 		if nr > 0 {
-			r.rawBuf = append(r.rawBuf, tmp[:nr]...)
+			r.rawBuf = append(r.rawBuf, r.readBuf[:nr]...)
 		}
 		eofNow := errors.Is(err, io.EOF)
 		if err != nil && !eofNow {
@@ -461,7 +471,13 @@ func (r *utf16StreamReader) Read(p []byte) (int, error) {
 
 		evenLen := len(r.rawBuf) &^ 1
 		if evenLen > 0 {
-			u16 := make([]uint16, evenLen/2)
+			pairCount := evenLen / 2
+			if cap(r.u16Buf) < pairCount {
+				r.u16Buf = make([]uint16, pairCount)
+			} else {
+				r.u16Buf = r.u16Buf[:pairCount]
+			}
+			u16 := r.u16Buf
 			for i := 0; i < evenLen; i += 2 {
 				if r.bigEndian {
 					u16[i/2] = uint16(r.rawBuf[i])<<8 | uint16(r.rawBuf[i+1])
@@ -478,10 +494,23 @@ func (r *utf16StreamReader) Read(p []byte) (int, error) {
 					consumeBytes -= 2
 				}
 			}
-			if len(u16) > 0 {
-				runes := utf16.Decode(u16)
-				for _, ru := range runes {
-					r.utf8Buf = utf8.AppendRune(r.utf8Buf, ru)
+			r.utf8Buf = r.utf8Buf[:0]
+			r.utf8Off = 0
+			for i := 0; i < len(u16); i++ {
+				v := u16[i]
+				switch {
+				case v < 0xD800 || v >= 0xE000:
+					r.utf8Buf = utf8.AppendRune(r.utf8Buf, rune(v))
+				case v >= 0xD800 && v <= 0xDBFF:
+					// 高代理项后必须紧跟低代理项，否则视为损坏文本。
+					if i+1 < len(u16) && u16[i+1] >= 0xDC00 && u16[i+1] <= 0xDFFF {
+						r.utf8Buf = utf8.AppendRune(r.utf8Buf, utf16.DecodeRune(rune(v), rune(u16[i+1])))
+						i++
+						continue
+					}
+					return 0, fmt.Errorf("目录树文本包含不完整的 UTF-16 代理对")
+				default:
+					return 0, fmt.Errorf("目录树文本包含孤立 UTF-16 低代理项")
 				}
 			}
 			if consumeBytes > 0 {
@@ -499,11 +528,15 @@ func (r *utf16StreamReader) Read(p []byte) (int, error) {
 		}
 	}
 
-	if len(r.utf8Buf) == 0 {
+	if r.utf8Off >= len(r.utf8Buf) {
 		return 0, io.EOF
 	}
-	n := copy(p, r.utf8Buf)
-	r.utf8Buf = r.utf8Buf[n:]
+	n := copy(p, r.utf8Buf[r.utf8Off:])
+	r.utf8Off += n
+	if r.utf8Off >= len(r.utf8Buf) {
+		r.utf8Buf = r.utf8Buf[:0]
+		r.utf8Off = 0
+	}
 	return n, nil
 }
 

@@ -162,19 +162,32 @@ func TestTree115EncodingsAndFormats(t *testing.T) {
 func TestTree115TruncatedUTF16Rejected(t *testing.T) {
 	raw := encodeUTF16("|——media\n| |——a.mkv", false, true)
 	raw = raw[:len(raw)-1] // 制造奇数截断字节
-	p := filepath.Join(t.TempDir(), "bad.txt")
-	if err := os.WriteFile(p, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	src := NewTree115Source(config.CD2Config{}, nil, &http.Client{}, config.TaskConfig{
-		SourceType: config.SourceTree115,
-		TreeFile:   p,
-		SourceDir:  "/",
-		Mode:       config.ModeMountPath,
-		MountRoot:  "/mnt/115",
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if _, err := src.Walk(context.Background(), func(MediaItem) error { return nil }); err == nil {
-		t.Fatal("奇数截断 UTF-16 文件应返回错误")
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"奇数截断字节", raw},
+		// 末尾孤立高代理项（0xD83D 无后续低代理项）
+		{"孤立高代理项", append(encodeUTF16("|——media\n| |——a", false, true), 0x3D, 0xD8)},
+		// 末尾孤立低代理项（0xDC00 的 UTF-16LE 字节序为 0x00, 0xDC）
+		{"孤立低代理项", append(encodeUTF16("|——media\n| |——a", false, true), 0x00, 0xDC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "bad.txt")
+			if err := os.WriteFile(p, tc.data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			src := NewTree115Source(config.CD2Config{}, nil, &http.Client{}, config.TaskConfig{
+				SourceType: config.SourceTree115,
+				TreeFile:   p,
+				SourceDir:  "/",
+				Mode:       config.ModeMountPath,
+				MountRoot:  "/mnt/115",
+			}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if _, err := src.Walk(context.Background(), func(MediaItem) error { return nil }); err == nil {
+				t.Fatalf("损坏的 UTF-16 文件（%s）应返回错误", tc.name)
+			}
+		})
 	}
 }
 

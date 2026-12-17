@@ -132,7 +132,9 @@
       $('btn-setup-submit').disabled = !status.setup_token_configured;
       $('btn-setup-skip').disabled = !status.setup_token_configured;
       if (!status.setup_token_configured) {
-        showAuthAlert('请在服务端设置 STRM_GEN_SETUP_TOKEN 环境变量并重启服务。');
+        showAuthAlert(status.setup_token_too_short
+          ? 'STRM_GEN_SETUP_TOKEN 长度至少为 16 位，请更换更长令牌后重启服务。'
+          : '请在服务端设置 STRM_GEN_SETUP_TOKEN 环境变量并重启服务。');
       }
     } else {
       $('auth-title').textContent = '登录 strm-gen';
@@ -187,27 +189,38 @@
     const badge = $('sec-status-badge');
     badge.textContent = enabled ? '已开启登录认证' : '免认证运行';
     badge.className = 'badge ' + (enabled ? 'green' : 'amber');
-    $('sec-status-desc').textContent = enabled
-      ? '所有配置读写与任务控制均受登录会话或 API Key 保护'
-      : '当前未开启认证，建议仅在内网受信任环境中运行';
-
-    $('sec-env-banner').classList.toggle('hidden', !authStatus.env_managed);
     $('sec-enabled').checked = enabled;
     $('sec-enabled').disabled = !!authStatus.env_auth_managed;
     $('sec-session-hours').value = authStatus.session_hours || 168;
     $('sec-api-key').value = config.server?.auth?.api_key || '';
-    $('sec-api-key').disabled = !!authStatus.env_api_key;
-    $('btn-gen-apikey').disabled = !!authStatus.env_api_key;
-
+    // 免认证模式下后端要求请求头 X-Setup-Token 才允许修改凭据/API Key，WebUI 不携带该头故统一锁定
+    const disabledMode = !!authStatus.disabled_mode;
+    $('sec-api-key').disabled = !!(authStatus.env_api_key || disabledMode);
+    $('btn-gen-apikey').disabled = !!(authStatus.env_api_key || disabledMode);
+    $('btn-save-auth-settings').disabled = disabledMode;
+    const secEnvBanner = $('sec-env-banner');
+    secEnvBanner.classList.toggle('hidden', !(authStatus.env_managed || disabledMode));
+    if (disabledMode) {
+      secEnvBanner.innerHTML = authStatus.setup_token_required
+        ? '当前为免认证模式：管理员凭据、API Key 与认证策略已锁定，如需变更请通过 API 在请求头携带 <code>X-Setup-Token</code>（值同 <code>STRM_GEN_SETUP_TOKEN</code>）。'
+        : '当前为免认证模式：未配置可用的 <code>STRM_GEN_SETUP_TOKEN</code>（至少 16 位），管理员凭据、API Key 与认证策略已锁定；如需变更请编辑 <code>config.yaml</code> 并重启服务，或设置环境变量后重启。';
+    } else {
+      secEnvBanner.innerHTML = '当前部分认证配置由环境变量（<code>STRM_GEN_AUTH_*</code> / <code>STRM_GEN_API_KEY</code>）托管，WebUI 对应项仅作只读展示。';
+    }
     $('sec-username').value = authStatus.username || 'admin';
     $('sec-cur-pass-wrap').classList.toggle('hidden', !authStatus.has_password);
     $('sec-cur-pass').value = '';
     $('sec-new-pass').value = '';
     $('sec-new-pass2').value = '';
     ['sec-cur-pass', 'sec-new-pass', 'sec-new-pass2', 'btn-update-password'].forEach(id => {
-      $(id).disabled = !!authStatus.env_auth_managed;
+      $(id).disabled = !!(authStatus.env_auth_managed || disabledMode);
     });
-    $('sec-username').disabled = !!(authStatus.env_auth_managed || authStatus.env_username);
+    $('sec-username').disabled = !!(authStatus.env_auth_managed || authStatus.env_username || disabledMode);
+    $('sec-status-desc').textContent = disabledMode
+      ? '当前未开启认证；管理员凭据、API Key 与认证策略已锁定，需通过 API 携带 X-Setup-Token 或编辑 config.yaml 重启后变更'
+      : (enabled
+        ? '所有配置读写与任务控制均受登录会话或 API Key 保护'
+        : '当前未开启认证，建议仅在内网受信任环境中运行');
   }
 
   async function loadAllData() {
