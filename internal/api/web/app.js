@@ -151,9 +151,8 @@
     $('app-shell').classList.remove('hidden');
 
     const authed = !!status.enabled;
-    $('sidebar-username').textContent = authed ? `管理员 · ${status.username || 'admin'}` : '免认证模式（内网）';
+    $('account-username').textContent = authed ? `管理员 · ${status.username || 'admin'}` : '免认证模式（内网）';
     $('btn-logout').classList.toggle('hidden', !authed);
-    $('btn-logout-mobile').classList.toggle('hidden', !authed);
   }
 
   function switchView(view) {
@@ -162,7 +161,7 @@
       $(`view-${v}`).classList.toggle('hidden', v !== view);
       $(`view-${v}`).classList.toggle('active', v === view);
     });
-    document.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+    document.querySelectorAll('.nav-item').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.view === view);
     });
   }
@@ -266,10 +265,10 @@
       if (t.last_error || (t.stats && t.stats.failed > 0)) failedCount++;
     }
     $('kpi-total').textContent = tasks.length;
-    $('kpi-dist').textContent = `OpenList ${openCount} · 115 树 ${treeCount} · NAS ${localCount}`;
+    $('kpi-dist').textContent = `OpenList ${openCount} · 115 ${treeCount} · NAS ${localCount}`;
     $('kpi-running').textContent = runningCount;
     $('kpi-enabled').textContent = enabledCount;
-    $('kpi-cron').textContent = `${cronCount} 个已配置 Cron`;
+    $('kpi-cron').textContent = `${cronCount} 个已设置定时`;
     $('kpi-failed').textContent = failedCount;
   }
 
@@ -294,9 +293,12 @@
     const pageTasks = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
     if (!total) {
-      box.innerHTML = tasks.length
-        ? '<div class="empty">没有匹配当前筛选条件的任务</div>'
-        : '<div class="empty">暂无任务，点击右上角「+ 新建任务」开始配置</div>';
+      if (tasks.length) {
+        box.innerHTML = '<div class="empty">没有匹配当前筛选条件的任务</div>';
+      } else {
+        box.replaceChildren($('empty-tasks').content.cloneNode(true));
+        box.querySelector('[data-create]').onclick = () => openTaskModal(null);
+      }
       pager.classList.add('hidden');
       return;
     }
@@ -336,14 +338,14 @@
       }
       if (t.next_run) extraMeta.push(`下次定时：${esc(fmtTime(t.next_run))}`);
 
-      return `<article class="task src-${esc(srcType)} ${t.enabled === false ? 'is-disabled' : ''}">
+      return `<article class="task ${t.enabled === false ? 'is-disabled' : ''}">
         <div class="task-head">
           <span class="name">${esc(t.name || t.id)}</span>
-          <span class="badge gray">${esc(t.id)}</span>
+          ${t.name && t.name !== t.id ? `<span class="task-id">${esc(t.id)}</span>` : ''}
           <span class="badge src-${esc(srcType)}">${esc(SOURCE_LABEL[srcType] || srcType)}</span>
           <span class="badge">${esc(MODE_LABEL[t.mode] || t.mode)}</span>
           ${t.enabled === false ? '<span class="badge red">已禁用</span>' : ''}
-          ${t.cron ? `<span class="badge amber">⏱ ${esc(t.cron)}</span>` : '<span class="badge gray">仅手动</span>'}
+          ${t.cron ? `<span class="badge amber">定时 ${esc(t.cron)}</span>` : '<span class="badge gray">仅手动</span>'}
           ${t.only_new ? '<span class="badge gray">仅新增</span>' : ''}
           ${t.sync_delete ? '<span class="badge gray">同步删除</span>' : ''}
           ${t.overwrite ? '<span class="badge gray">覆盖</span>' : ''}
@@ -356,11 +358,13 @@
         ${extraMeta.length ? `<div class="task-meta">${extraMeta.map(x => `<span>${x}</span>`).join('')}</div>` : ''}
         <div class="task-foot">
           ${statusHTML}
-          <button type="button" class="btn primary sm" data-run="${esc(t.id)}" ${t.running || t.enabled === false ? 'disabled' : ''}>立即运行</button>
-          <button type="button" class="btn ghost sm" data-toggle="${esc(t.id)}">${t.enabled === false ? '启用' : '禁用'}</button>
-          <button type="button" class="btn ghost sm" data-edit="${esc(t.id)}">编辑</button>
-          <button type="button" class="btn ghost sm" data-copy="${esc(t.id)}">复制</button>
-          <button type="button" class="btn danger sm" data-del="${esc(t.id)}">删除</button>
+          <div class="task-actions">
+            <button type="button" class="btn ghost sm" data-run="${esc(t.id)}" ${t.running || t.enabled === false ? 'disabled' : ''}>运行</button>
+            <button type="button" class="btn ghost sm" data-toggle="${esc(t.id)}">${t.enabled === false ? '启用' : '禁用'}</button>
+            <button type="button" class="btn ghost sm" data-edit="${esc(t.id)}">编辑</button>
+            <button type="button" class="btn ghost sm" data-copy="${esc(t.id)}">复制</button>
+            <button type="button" class="btn danger sm" data-del="${esc(t.id)}">删除</button>
+          </div>
         </div>
       </article>`;
     }).join('');
@@ -602,7 +606,7 @@
     };
   });
 
-  document.querySelectorAll('.nav-item, .mobile-tab').forEach(btn => {
+  document.querySelectorAll('.nav-item').forEach(btn => {
     btn.onclick = () => switchView(btn.dataset.view);
   });
 
@@ -699,7 +703,6 @@
     await bootstrapAuth();
   }
   $('btn-logout').onclick = doLogout;
-  $('btn-logout-mobile').onclick = doLogout;
 
   // 筛选与搜索
   $('source-filters').onclick = e => {
@@ -1036,7 +1039,6 @@
     try {
       const ver = await fetch('/api/version').then(r => r.json());
       $('app-version').textContent = 'v' + (ver.version || 'dev');
-      $('mobile-version').textContent = 'v' + (ver.version || 'dev');
     } catch (_) {}
     await bootstrapAuth();
   })();
