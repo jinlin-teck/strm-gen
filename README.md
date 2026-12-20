@@ -19,8 +19,8 @@
 | 数据源 | 类型标识 | 核心原理 | 输出 `.strm` 形态 | 典型适用场景 |
 | --- | --- | --- | --- | --- |
 | **数据源 A** | `openlist` | 保留原 OpenList/Alist API 扫描（默认） | `alist_url` / `alist_path` / `path_replace` | 115 日常追更小目录、其它网盘、需要 302 签名直链 |
-| **数据源 B** | `tree_115` | 流式解析 115 导出的目录树 `.txt`（UTF-16LE/BE/UTF-8，支持 glob 自动选最新） | `cd2_webdav`（`http://.../dav/...`）或 `mount_path`（`/mnt/115/...`） | 115 几万级冷存量库铺底、扫描阶段零 API 请求；走 WebDAV HTTP 摆脱 CD2 重启掉挂载 |
-| **数据源 C** | `local_fs` | 扫描本地路径（含 NFS/SMB 挂载；自动识别挂载类型，含哨兵校验、防循环软链、远程挂载并发 stat 与失效中止） | `http_url`（局域网静态 HTTP 直链）或 `local_path` | 局域网 NAS 资源：`.strm` + NFO/海报落本地 SSD，Emby 浏览零唤醒，播放时按需 HTTP 拉流 |
+| **数据源 B** | `tree_115` | 流式解析 115 导出的目录树 `.txt`（UTF-16LE/BE/UTF-8；支持本地路径/glob、HTTP(S) 直链与 `openlist://` 自动挑最新带签拉取） | `http_url` / `raw_path` / `path_replace` | 115 几万级冷存量库铺底、扫描阶段零列目录风控；不绑定特定挂载工具，灵活输出 HTTP 链接或挂载路径 |
+| **数据源 C** | `local_fs` | 扫描本地路径（含 NFS/SMB 挂载；自动识别挂载类型，含哨兵校验、防循环软链、远程挂载并发 stat 与失效中止） | `http_url` / `raw_path` / `path_replace` | 局域网 NAS 资源：`.strm` + NFO/海报落本地 SSD，Emby 浏览零唤醒，播放时按需 HTTP 拉流或路径映射 |
 
 ## 快速开始
 
@@ -49,7 +49,7 @@ mkdir -p ./config && cp config.example.yaml ./config/config.yaml
 docker compose up -d
 ```
 
-容器内只能看到挂载进去的目录；`tasks[].target_dir`、数据源 B 的 `tree_file` / `mount_root`、数据源 C 的 `source_dir` / `sentinel_file` 必须与挂载路径一致；`TZ` 决定 Cron 定时执行的时区。
+容器内只能看到挂载进去的目录；`tasks[].target_dir`、数据源 B 的本地 `tree_file`、数据源 C 的 `source_dir` / `sentinel_file` 必须与挂载路径一致；`TZ` 决定 Cron 定时执行的时区。
 
 命令行参数：`--config` 指定配置文件路径（默认 `config.yaml`）；`--debug` 输出调试日志；`--version` 输出版本号并退出。
 
@@ -67,7 +67,11 @@ docker compose up -d
 
 完整示例见 [config.example.yaml](./config.example.yaml)，配置解析启用严格模式（`KnownFields(true)`）：
 
-- **全局按需校验**：仅当存在**启用中**的 `openlist` 任务时才要求填写 `alist.base_url` 与 `alist.token`；仅当存在启用中的 `tree_115 (cd2_webdav)` 任务且未通过 `public_url` 完全独立覆盖时才要求填写 `cd2.webdav_url`。
+- **全局按需校验**：仅当存在**启用中**的 `openlist` 任务，或启用中使用 `openlist://` 目录树的 `tree_115` 任务时，才要求填写 `alist.base_url` 与 `alist.token`。
+- **目录树位置（`tree_file`）**：支持三种写法：
+  1. Linux 本地路径或通配符（如 `/mnt/115/media/根目录*_目录树.txt`，不限本地磁盘、rclone、CD2 或 NFS 挂载）；
+  2. HTTP(S) 直链（如 `http://192.168.1.10:8090/tree.txt`；内网免鉴权可留空 `http_auth`，如需鉴权可配置 Basic Auth 或自定义 `Authorization` 请求头；若指向 OpenList `/d/...` 请注意下载签名设置）；
+  3. OpenList 路径（如 `openlist:///115/目录树/*_目录树.txt`），自动复用全局 OpenList 连接按修改时间挑选最新非空文件并带签名下载。
 - **通用保护字段**：
   - `only_new`: 首次运行建立基线快照（`baselines/<task_id>.json`），后续仅处理新增或变化条目（`tree_115` 条目大小为 `-1`）。
   - `sync_delete` + `min_videos_for_delete`: 扫描视频数低于阈值（默认 `1`）、扫描出错或健康检查失败（如 `sentinel_file` 缺失、目录树截断）时自动阻断同步删除；跨所有数据源禁止多任务 `target_dir` 重叠开启 `sync_delete`。
@@ -86,8 +90,30 @@ docker compose up -d
 | GET / PUT | `/api/config` | 读取 / 保存配置并热加载（自动保留密码哈希） | 需认证 |
 | GET | `/api/tasks` | 任务列表（含运行状态、统计、下次定时） | 需认证 |
 | POST | `/api/tasks/{id}/run` | 手动异步触发指定任务 | 需认证 |
-| POST | `/api/sources/test` | 统一源连通性测试（`openlist` / `tree_115` / `cd2` / `local_fs`） | 需认证 |
+| POST | `/api/sources/test` | 统一源连通性测试（`openlist` / `tree_115` / `local_fs`） | 需认证 |
 | POST | `/api/alist/test` | OpenList 连接测试（向后兼容） | 需认证 |
+
+## 推荐搭配插件（Emby / Jellyfin）
+
+使用 `strm-gen` 生成 `.strm` 后，推荐搭配以下同作者开源 `.strm` 增强插件，解决媒体库信息预提取、点播起播慢以及重建/迁移重复探测网盘的问题：
+
+| 媒体服务器 | 插件项目 | 适用版本 | 核心能力 |
+| --- | --- | --- | --- |
+| **Emby** | [StrmTool](https://github.com/jinlin-teck/StrmTool) | Emby 4.8+ | 入库自动预提取音视频编码、分辨率、字幕、章节、音乐内嵌标签与外挂 `.lrc`/`.elrc` 歌词，加速起播；自动导出 `-mediainfo.json` 本地备份（支持同目录或集中目录），重建/迁移媒体库后离线一键恢复（零远程请求） |
+| **Jellyfin** | [StrmTool-Jellyfin](https://github.com/jinlin-teck/StrmTool-Jellyfin) | Jellyfin 12+（.NET 10；旧版请见 [StrmTool](https://github.com/jinlin-teck/StrmTool)） | 支持添加存储库在线安装；预提取媒体技术信息实现秒开、`.strmtool.json` 本地缓存与离线恢复、元数据防重置自动修复（避免 `.strm` 文件大小回退为几十字节），并修复 `.strm` 音频直连播放与外挂歌词关联 |
+
+## 从 v3.x 升级至 v4.0 迁移说明（破坏性配置变更）
+
+新版移除了与 CloudDrive2 强绑定的专用配置，将 `tree_115` 与 `local_fs` 统一为 `http_url` / `raw_path` / `path_replace` 三种输出模式。由于配置解析启用了严格字段检查（`KnownFields(true)`），升级前请按以下对照更新 `config.yaml`：
+
+| 旧配置（已移除） | 新配置替代方案 |
+| --- | --- |
+| 顶层 `cd2` 配置块（`webdav_url` / `username` / `password` / `wait_time`） | 删除顶层 `cd2`；如需鉴权请在对应 `tree_115` 任务下配置 `http_auth`（同源目录树/伴生共用） |
+| `tree_115`：`mode: cd2_webdav` + `webdav_prefix` / `public_url` / `embed_auth` | 改为 `mode: http_url` + `public_url`（填写完整 HTTP 访问前缀，如 `http://host:19798/dav/115/media/电影`） |
+| `tree_115`：`mode: mount_path` + `mount_root` | 改为 `mode: path_replace` + `prefix_to`（将 `source_dir` 替换为本地挂载路径，如 `/mnt/115/media/电影`） |
+| `local_fs`：`http_prefix` | 改为 `public_url`（配合 `mode: http_url`） |
+| `local_fs`：`mode: local_path`（无 `prefix_to`） | 改为 `mode: raw_path` |
+| `local_fs`：`mode: local_path` + `prefix_to` | 改为 `mode: path_replace` + `prefix_to`（`url_prefix` 留空默认替换 `source_dir`） |
 
 ## 从 v2.x 升级说明
 

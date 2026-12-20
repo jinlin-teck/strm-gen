@@ -1,14 +1,16 @@
 package source
 
 import (
-	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	"strm-gen/internal/config"
 )
 
 // baseSkipNames 是所有数据源均跳过的系统缩略图目录与元数据文件（全小写）。
@@ -74,6 +76,109 @@ func EnsureSlash(p string) string {
 	return p
 }
 
+// FormatGenericStrmContent 统一生成 tree_115 与 local_fs 的输出内容（http_url / raw_path / path_replace）。
+// 当 forceEncodeHTTP 为 true 且最终产出为 http(s):// 链接时，强制对拼接路径段进行 URL 编码（用于伴生文件 HTTP 拉取）。
+func FormatGenericStrmContent(task config.TaskConfig, item MediaItem, forceEncodeHTTP bool) (string, error) {
+	switch task.Mode {
+	case config.ModeHTTPURL:
+		if strings.TrimSpace(task.PublicURL) == "" {
+			return "", fmt.Errorf("http_url 模式缺少 public_url")
+		}
+		encode := forceEncodeHTTP || task.EncodeEnabled()
+		base, err := formatHTTPPrefix(task.PublicURL, encode)
+		if err != nil {
+			return "", err
+		}
+		rel := strings.TrimLeft(item.RelPath, "/")
+		if encode {
+			rel = EncodePathSegments(rel)
+		}
+		return base + "/" + rel, nil
+
+	case config.ModeRawPath:
+		return filepath.ToSlash(item.FullID), nil
+
+	case config.ModePathReplace:
+		full := filepath.ToSlash(item.FullID)
+		srcPrefix := strings.TrimSpace(task.URLPrefix)
+		if srcPrefix == "" {
+			srcPrefix = filepath.ToSlash(strings.TrimSpace(task.SourceDir))
+		} else {
+			srcPrefix = filepath.ToSlash(srcPrefix)
+		}
+		if strings.HasPrefix(srcPrefix, "/") {
+			srcPrefix = path.Clean(srcPrefix)
+		}
+		trimSrc := strings.TrimRight(srcPrefix, "/")
+		var rest string
+		switch {
+		case trimSrc == "":
+			if !strings.HasPrefix(full, "/") {
+				return "", fmt.Errorf("路径 %q 不包含前缀 %q", full, srcPrefix)
+			}
+			rest = full
+		case strings.HasPrefix(full, trimSrc+"/"):
+			rest = strings.TrimPrefix(full, trimSrc)
+		default:
+			return "", fmt.Errorf("路径 %q 不包含前缀 %q", full, srcPrefix)
+		}
+
+		prefixTo := strings.TrimSpace(task.PrefixTo)
+		encode := task.PathReplaceEncodeEnabled()
+		if forceEncodeHTTP && config.IsHTTPPrefix(prefixTo) {
+			encode = true
+		}
+		if encode {
+			rest = EncodePathSegments(rest)
+		}
+		if prefixTo == "" {
+			return rest, nil
+		}
+		if config.IsHTTPPrefix(prefixTo) {
+			base, err := formatHTTPPrefix(prefixTo, encode)
+			if err != nil {
+				return "", err
+			}
+			return base + rest, nil
+		}
+		return strings.TrimRight(filepath.ToSlash(prefixTo), "/") + rest, nil
+	}
+	return "", fmt.Errorf("不支持的 mode %q", task.Mode)
+}
+
+func formatHTTPPrefix(raw string, encode bool) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if !encode {
+		return trimmed, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("无效的 HTTP 前缀 %q", SanitizeURLForLog(trimmed))
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(trimmed, "#") {
+		return "", fmt.Errorf("HTTP 前缀 %q 不能包含查询参数或片段", SanitizeURLForLog(trimmed))
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if u.RawPath != "" {
+		u.RawPath = strings.TrimRight(u.RawPath, "/")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// ApplyHTTPAuth 按需为 HTTP 请求附加任务级可选鉴权头（优先自定义 Authorization 头，其次 Basic Auth）。
+func ApplyHTTPAuth(req *http.Request, auth *config.HTTPAuthConfig) {
+	if auth == nil || auth.IsEmpty() {
+		return
+	}
+	if h := strings.TrimSpace(auth.Header); h != "" {
+		req.Header.Set("Authorization", h)
+		return
+	}
+	if u := strings.TrimSpace(auth.Username); u != "" {
+		req.SetBasicAuth(u, auth.Password)
+	}
+}
+
 // CheckOpenListURLPrefix 检查 path_replace 模式的 url_prefix 是否与下载基址匹配。
 func CheckOpenListURLPrefix(baseURL, urlPrefix string) error {
 	dlBase := baseURL + "/d"
@@ -121,14 +226,46 @@ func SanitizeURLForLog(raw string) string {
 	return raw
 }
 
-// SameOriginURL 判断两个 HTTP(S) URL 规范化后是否同源（scheme 与 host 大小写不敏感一致）。
+// SameOriginURL 判断两个 HTTP(S) URL 规范化后是否同源（scheme 与 host:port 大小写不敏感一致）。
 func SameOriginURL(a, b string) bool {
-	ua, errA := url.Parse(strings.TrimSpace(a))
-	ub, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil || ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
-		return false
+	return config.SameOriginURL(a, b)
+}
+
+// NewHTTPClient 创建带跨源重定向鉴权保护的 HTTP 客户端：
+// 重定向跳转到非同源地址（含跨端口或子域）时主动剥离 Authorization、Cookie 与 Referer，同时保留 User-Agent。
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: stripAuthOnCrossOriginRedirect,
 	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
+func withSafeRedirect(hc *http.Client) *http.Client {
+	if hc == nil {
+		return NewHTTPClient(10 * time.Minute)
+	}
+	if hc.CheckRedirect != nil {
+		return hc
+	}
+	cp := *hc
+	cp.CheckRedirect = stripAuthOnCrossOriginRedirect
+	return &cp
+}
+
+func stripAuthOnCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	cur := req.URL.String()
+	for _, prev := range via {
+		if !SameOriginURL(cur, prev.URL.String()) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Referer")
+			break
+		}
+	}
+	return nil
 }
 
 // SanitizeURLError 脱敏 *url.Error 中携带的敏感查询参数与认证信息。
@@ -138,55 +275,4 @@ func SanitizeURLError(err error) error {
 		return &url.Error{Op: ue.Op, URL: SanitizeURLForLog(ue.URL), Err: ue.Err}
 	}
 	return err
-}
-
-// Throttler 保证并发调用之间的最小请求间隔，等待在锁外进行并在 ctx 取消时撤销队尾预留。
-type Throttler struct {
-	mu      sync.Mutex
-	wait    time.Duration
-	lastReq time.Time
-}
-
-// NewThrottler 创建限速器，waitMs <= 0 时不限速。
-func NewThrottler(waitMs int) *Throttler {
-	if waitMs < 0 {
-		waitMs = 0
-	}
-	return &Throttler{wait: time.Duration(waitMs) * time.Millisecond}
-}
-
-// Wait 等待直到允许发起下一次请求。
-func (t *Throttler) Wait(ctx context.Context) error {
-	if t == nil || t.wait <= 0 {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	t.mu.Lock()
-	now := time.Now()
-	next := t.lastReq.Add(t.wait)
-	if now.After(next) {
-		next = now
-	}
-	t.lastReq = next
-	t.mu.Unlock()
-
-	delay := time.Until(next)
-	if delay <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		t.mu.Lock()
-		if t.lastReq.Equal(next) {
-			t.lastReq = next.Add(-t.wait)
-		}
-		t.mu.Unlock()
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
 }

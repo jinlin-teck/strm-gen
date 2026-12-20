@@ -20,7 +20,6 @@ import (
 type Config struct {
 	Server ServerConfig `yaml:"server" json:"server"`
 	Alist  AlistConfig  `yaml:"alist" json:"alist"`
-	CD2    CD2Config    `yaml:"cd2,omitempty" json:"cd2,omitempty"`
 	Tasks  []TaskConfig `yaml:"tasks" json:"tasks"`
 }
 
@@ -67,12 +66,31 @@ type AlistConfig struct {
 	UserAgent string `yaml:"user_agent" json:"user_agent"` // HTTP User-Agent；115 等网盘会按 UA 校验下载签名，留空用默认
 }
 
-// CD2Config 描述 CloudDrive2 WebDAV 连接（用于数据源 B 的 cd2_webdav 模式）。
-type CD2Config struct {
-	WebDAVURL string `yaml:"webdav_url,omitempty" json:"webdav_url,omitempty"` // 如 http://192.168.1.10:19798/dav
-	Username  string `yaml:"username,omitempty" json:"username,omitempty"`     // 只读账号（可选）
-	Password  string `yaml:"password,omitempty" json:"password,omitempty"`     // 账号密码（可选）
-	WaitTime  int    `yaml:"wait_time,omitempty" json:"wait_time,omitempty"`   // WebDAV 伴生下载最小间隔（毫秒）
+// HTTPAuthConfig 描述访问 HTTP(S) 目录树或 HTTP 伴生文件时的可选鉴权配置。
+// 内网免鉴权场景下可全部留空。
+type HTTPAuthConfig struct {
+	Username string `yaml:"username,omitempty" json:"username,omitempty"` // Basic Auth 用户名（可选）
+	Password string `yaml:"password,omitempty" json:"password,omitempty"` // Basic Auth 密码（可选）
+	Header   string `yaml:"header,omitempty" json:"header,omitempty"`     // 自定义 Authorization 请求头，如 "Bearer xxx"（优先于 Basic Auth）
+}
+
+// IsEmpty 返回该鉴权配置是否为空。
+func (a *HTTPAuthConfig) IsEmpty() bool {
+	if a == nil {
+		return true
+	}
+	return strings.TrimSpace(a.Username) == "" &&
+		a.Password == "" &&
+		strings.TrimSpace(a.Header) == ""
+}
+
+// Clone 返回鉴权配置的深拷贝。
+func (a *HTTPAuthConfig) Clone() *HTTPAuthConfig {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
 }
 
 // DefaultUserAgent 默认 UA。Go 默认 UA (Go-http-client) 会被 115 网盘的
@@ -89,17 +107,13 @@ const (
 // STRM 内容模式。
 const (
 	// 数据源 A（openlist）模式
-	ModeAlistURL    = "alist_url"    // Alist 下载直链 {base_url}/d/...?sign=...
-	ModeAlistPath   = "alist_path"   // Alist 内部路径
-	ModePathReplace = "path_replace" // 替换 URL 前缀（可选 URL 编码）
+	ModeAlistURL    = "alist_url"    // OpenList 下载直链 {base_url}/d/...?sign=...
+	ModeAlistPath   = "alist_path"   // OpenList 内部路径
+	ModePathReplace = "path_replace" // 路径/URL 前缀替换（三源通用）
 
-	// 数据源 B（tree_115）模式
-	ModeMountPath = "mount_path" // 本地挂载路径（如 /mnt/115/...）
-	ModeCD2WebDAV = "cd2_webdav" // CloudDrive2 WebDAV HTTP 链接
-
-	// 数据源 C（local_fs）模式
-	ModeHTTPURL   = "http_url"   // 局域网静态 HTTP 服务直链
-	ModeLocalPath = "local_path" // 本地路径（或经 prefix_to 重映射）
+	// 数据源 B（tree_115）与数据源 C（local_fs）通用模式
+	ModeHTTPURL = "http_url" // HTTP(S) 访问链接（public_url + 相对路径）
+	ModeRawPath = "raw_path" // 原始路径（目录树内路径或本地路径）
 )
 
 var validSourceTypes = map[string]bool{
@@ -114,14 +128,10 @@ var openListModes = map[string]bool{
 	ModePathReplace: true,
 }
 
-var tree115Modes = map[string]bool{
-	ModeMountPath: true,
-	ModeCD2WebDAV: true,
-}
-
-var localFSModes = map[string]bool{
-	ModeHTTPURL:   true,
-	ModeLocalPath: true,
+var genericModes = map[string]bool{
+	ModeHTTPURL:     true,
+	ModeRawPath:     true,
+	ModePathReplace: true,
 }
 
 // cronParser 与 app 层调度器一致（6 段带秒），用于保存配置前预校验 cron 表达式，
@@ -139,21 +149,18 @@ type TaskConfig struct {
 	TargetDir  string `yaml:"target_dir" json:"target_dir"`                       // 本地 strm 输出目录
 	Mode       string `yaml:"mode" json:"mode"`
 
-	// 数据源 A（openlist）与共享输出映射字段
-	PublicURL string `yaml:"public_url,omitempty" json:"public_url,omitempty"` // alist_url 覆盖域名 / cd2_webdav 覆盖基址
-	URLPrefix string `yaml:"url_prefix,omitempty" json:"url_prefix,omitempty"` // path_replace 模式：被替换的 URL 前缀
-	PrefixTo  string `yaml:"prefix_to,omitempty" json:"prefix_to,omitempty"`   // path_replace / local_path 模式：前缀替换为
-	URLEncode *bool  `yaml:"url_encode,omitempty" json:"url_encode,omitempty"` // 路径是否 URL 编码，默认 true
-	WithSign  bool   `yaml:"with_sign,omitempty" json:"with_sign,omitempty"`   // path_replace 模式：URL 末尾是否附加签名（?sign=）
+	// 共享输出映射字段
+	PublicURL string `yaml:"public_url,omitempty" json:"public_url,omitempty"` // openlist(alist_url) 覆盖公网地址 / tree_115 & local_fs(http_url) 的 HTTP 访问前缀
+	URLPrefix string `yaml:"url_prefix,omitempty" json:"url_prefix,omitempty"` // path_replace：被替换前缀（tree_115/local_fs 留空默认使用 source_dir）
+	PrefixTo  string `yaml:"prefix_to,omitempty" json:"prefix_to,omitempty"`   // path_replace：替换为的目标前缀（支持本地路径或 http(s):// 链接）
+	URLEncode *bool  `yaml:"url_encode,omitempty" json:"url_encode,omitempty"` // 路径是否按段 URL 编码
+	WithSign  bool   `yaml:"with_sign,omitempty" json:"with_sign,omitempty"`   // openlist(path_replace)：URL 末尾是否附加签名（?sign=）
 
 	// 数据源 B（tree_115）专属字段
-	TreeFile     string `yaml:"tree_file,omitempty" json:"tree_file,omitempty"`         // 目录树文件路径或 glob（自动选最新非空文件）
-	MountRoot    string `yaml:"mount_root,omitempty" json:"mount_root,omitempty"`       // mount_path 输出前缀，或 cd2_webdav 本地读取伴生文件的前缀
-	WebDAVPrefix string `yaml:"webdav_prefix,omitempty" json:"webdav_prefix,omitempty"` // cd2_webdav 拼接到 WebDAV 基址后的路径前缀
-	EmbedAuth    bool   `yaml:"embed_auth,omitempty" json:"embed_auth,omitempty"`       // cd2_webdav 是否在 .strm 中内嵌 user:pass@
+	TreeFile string          `yaml:"tree_file,omitempty" json:"tree_file,omitempty"` // 目录树位置：本地路径/glob、http(s):// 直链或 openlist:/// 路径
+	HTTPAuth *HTTPAuthConfig `yaml:"http_auth,omitempty" json:"http_auth,omitempty"` // 访问 HTTP(S) 目录树或伴生文件时的可选鉴权（免鉴权可留空）
 
 	// 数据源 C（local_fs）专属字段
-	HTTPPrefix   string `yaml:"http_prefix,omitempty" json:"http_prefix,omitempty"`     // http_url 模式的局域网 HTTP 前缀
 	SentinelFile string `yaml:"sentinel_file,omitempty" json:"sentinel_file,omitempty"` // 挂载点哨兵文件，缺失时中止任务并阻断 sync_delete
 	SkipSymlinks *bool  `yaml:"skip_symlinks,omitempty" json:"skip_symlinks,omitempty"` // 是否跳过符号链接，默认 true
 
@@ -203,9 +210,22 @@ func (t *TaskConfig) EffectiveSourceType() string {
 	return SourceOpenList
 }
 
-// EncodeEnabled 返回拼接 URL 时是否做逐段 URL 编码（默认开启）。
+// EncodeEnabled 返回 HTTP 链接模式下是否做逐段 URL 编码（默认开启）。
 func (t *TaskConfig) EncodeEnabled() bool {
 	return t.URLEncode == nil || *t.URLEncode
+}
+
+// PathReplaceEncodeEnabled 返回 path_replace 模式下是否做逐段 URL 编码。
+// 显式指定 url_encode 时完全遵从用户配置；未指定时 openlist 默认开启，
+// tree_115 / local_fs 仅在 prefix_to 为 http(s):// 链接时默认开启，本地路径默认不编码。
+func (t *TaskConfig) PathReplaceEncodeEnabled() bool {
+	if t.URLEncode != nil {
+		return *t.URLEncode
+	}
+	if t.EffectiveSourceType() == SourceOpenList {
+		return true
+	}
+	return IsHTTPPrefix(t.PrefixTo)
 }
 
 // SkipSymlinksEnabled 返回 local_fs 扫描是否跳过符号链接（默认开启）。
@@ -269,6 +289,40 @@ func normalizeExts(exts []string) []string {
 	return out
 }
 
+// IsHTTPPrefix 判断字符串是否以 http:// 或 https:// 开头（大小写不敏感）。
+func IsHTTPPrefix(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
+}
+
+// IsHTTPTreeFile 判断 tree_file 是否为 HTTP(S) 链接。
+func IsHTTPTreeFile(raw string) bool {
+	return IsHTTPPrefix(raw)
+}
+
+// IsOpenListTreeFile 判断 tree_file 是否为 openlist:// 协议路径。
+func IsOpenListTreeFile(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(low, "openlist://")
+}
+
+// ParseOpenListTreePath 解析 openlist:///dir/file_or_glob 形式的路径，返回规范化后的 OpenList 内部路径。
+func ParseOpenListTreePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !IsOpenListTreeFile(trimmed) {
+		return "", fmt.Errorf("必须以 openlist:// 开头")
+	}
+	rest := trimmed[len("openlist://"):]
+	if !strings.HasPrefix(rest, "/") {
+		return "", fmt.Errorf("openlist:// 后必须紧跟以 / 开头的 OpenList 内部路径（例如 openlist:///115/目录树/*_目录树.txt）")
+	}
+	clean := path.Clean(rest)
+	if clean == "/" || clean == "." || strings.HasSuffix(rest, "/") {
+		return "", fmt.Errorf("openlist:// 目录树路径必须指向具体文件或文件名通配符")
+	}
+	return clean, nil
+}
+
 // NormalizeBaseURL 清理首尾空白与末尾斜杠；非空且未带协议时默认补 https://。
 func NormalizeBaseURL(raw string) string {
 	u := strings.TrimSpace(raw)
@@ -281,12 +335,67 @@ func NormalizeBaseURL(raw string) string {
 	return strings.TrimRight(u, "/")
 }
 
-func validateHTTPURL(raw string) error {
-	u, err := url.Parse(raw)
+// ValidateHTTPAuth 校验任务级可选 HTTP 鉴权配置。
+func ValidateHTTPAuth(a *HTTPAuthConfig) error {
+	if a.IsEmpty() {
+		return nil
+	}
+	if strings.ContainsAny(a.Header, "\r\n") {
+		return fmt.Errorf("http_auth.header 不能包含换行符")
+	}
+	if strings.TrimSpace(a.Header) == "" && strings.TrimSpace(a.Username) == "" && a.Password != "" {
+		return fmt.Errorf("配置 http_auth.password 时必须同时填写 http_auth.username（或改用 http_auth.header）")
+	}
+	return nil
+}
+
+// ValidateHTTPURL 校验字符串是否为有效的 http(s) 地址。
+func ValidateHTTPURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("必须为有效的 http(s) 地址")
 	}
 	return nil
+}
+
+// ValidateHTTPPrefixURL 校验用作路径拼接前缀的 http(s) 地址（不允许携带查询参数或片段）。
+func ValidateHTTPPrefixURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("必须为有效的 http(s) 地址")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.HasSuffix(trimmed, "#") {
+		return fmt.Errorf("前缀地址不能包含查询参数（?）或片段（#）")
+	}
+	return nil
+}
+
+// SameOriginURL 判断两个 HTTP(S) URL 是否同源（scheme 与 host:port 大小写不敏感一致）。
+func SameOriginURL(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
+
+func cleanGenericPathPrefix(raw string, isLocalFS bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if IsHTTPPrefix(s) {
+		return strings.TrimRight(s, "/")
+	}
+	if isLocalFS {
+		return filepath.Clean(s)
+	}
+	if strings.HasPrefix(s, "/") {
+		return path.Clean(s)
+	}
+	return strings.TrimRight(s, "/")
 }
 
 func isRootDir(p string) bool {
@@ -324,18 +433,12 @@ func (c *Config) Validate() error {
 	}
 
 	if strings.TrimSpace(c.Alist.BaseURL) != "" {
-		if err := validateHTTPURL(NormalizeBaseURL(c.Alist.BaseURL)); err != nil {
+		if err := ValidateHTTPURL(NormalizeBaseURL(c.Alist.BaseURL)); err != nil {
 			return fmt.Errorf("alist.base_url 非法: %w", err)
-		}
-	}
-	if strings.TrimSpace(c.CD2.WebDAVURL) != "" {
-		if err := validateHTTPURL(NormalizeBaseURL(c.CD2.WebDAVURL)); err != nil {
-			return fmt.Errorf("cd2.webdav_url 非法: %w", err)
 		}
 	}
 
 	needAlist := false
-	needCD2WebDAV := false
 	seen := map[string]bool{}
 
 	for i, t := range c.Tasks {
@@ -385,14 +488,8 @@ func (c *Config) Validate() error {
 			if err := validateTree115Task(t); err != nil {
 				return err
 			}
-			mode := t.Mode
-			if mode == "" {
-				mode = ModeCD2WebDAV
-			}
-			if t.IsEnabled() && mode == ModeCD2WebDAV {
-				if strings.TrimSpace(t.PublicURL) == "" {
-					needCD2WebDAV = true
-				}
+			if t.IsEnabled() && IsOpenListTreeFile(t.TreeFile) {
+				needAlist = true
 			}
 		case SourceLocalFS:
 			if err := validateLocalFSTask(t); err != nil {
@@ -403,15 +500,10 @@ func (c *Config) Validate() error {
 
 	if needAlist {
 		if strings.TrimSpace(c.Alist.BaseURL) == "" {
-			return fmt.Errorf("存在启用的 openlist 任务，alist.base_url 不能为空")
+			return fmt.Errorf("存在启用中的 OpenList 任务或 openlist:// 目录树任务，alist.base_url 不能为空")
 		}
 		if strings.TrimSpace(c.Alist.Token) == "" {
-			return fmt.Errorf("存在启用的 openlist 任务，alist.token 不能为空（仅支持令牌认证）")
-		}
-	}
-	if needCD2WebDAV {
-		if strings.TrimSpace(c.CD2.WebDAVURL) == "" {
-			return fmt.Errorf("存在启用的 tree_115 (cd2_webdav) 任务，cd2.webdav_url 不能为空")
+			return fmt.Errorf("存在启用中的 OpenList 任务或 openlist:// 目录树任务，alist.token 不能为空（仅支持令牌认证）")
 		}
 	}
 
@@ -442,10 +534,8 @@ func validateOpenListTask(t TaskConfig) error {
 	if !strings.HasPrefix(t.SourceDir, "/") {
 		return fmt.Errorf("task %q: source_dir %q 必须以 / 开头", t.ID, t.SourceDir)
 	}
-	if strings.TrimSpace(t.TreeFile) != "" || strings.TrimSpace(t.MountRoot) != "" ||
-		strings.TrimSpace(t.WebDAVPrefix) != "" || t.EmbedAuth ||
-		strings.TrimSpace(t.HTTPPrefix) != "" || strings.TrimSpace(t.SentinelFile) != "" ||
-		t.SkipSymlinks != nil {
+	if strings.TrimSpace(t.TreeFile) != "" || !t.HTTPAuth.IsEmpty() ||
+		strings.TrimSpace(t.SentinelFile) != "" || t.SkipSymlinks != nil {
 		return fmt.Errorf("task %q: openlist 数据源不能配置其他数据源专属字段", t.ID)
 	}
 	mode := t.Mode
@@ -465,10 +555,10 @@ func validateOpenListTask(t TaskConfig) error {
 		if mode != ModeAlistURL {
 			return fmt.Errorf("task %q: public_url 仅 alist_url 模式可用", t.ID)
 		}
-		if !strings.HasPrefix(t.PublicURL, "http://") && !strings.HasPrefix(t.PublicURL, "https://") {
+		if !IsHTTPPrefix(t.PublicURL) {
 			return fmt.Errorf("task %q: public_url 必须以 http:// 或 https:// 开头", t.ID)
 		}
-		if err := validateHTTPURL(t.PublicURL); err != nil {
+		if err := ValidateHTTPURL(t.PublicURL); err != nil {
 			return fmt.Errorf("task %q: public_url %w", t.ID, err)
 		}
 	}
@@ -476,8 +566,22 @@ func validateOpenListTask(t TaskConfig) error {
 }
 
 func validateTree115Task(t TaskConfig) error {
-	if strings.TrimSpace(t.TreeFile) == "" {
+	treeFile := strings.TrimSpace(t.TreeFile)
+	if treeFile == "" {
 		return fmt.Errorf("task %q: tree_115 数据源必须配置 tree_file", t.ID)
+	}
+	switch {
+	case IsHTTPTreeFile(treeFile):
+		if err := ValidateHTTPURL(treeFile); err != nil {
+			return fmt.Errorf("task %q: tree_file %w", t.ID, err)
+		}
+	case IsOpenListTreeFile(treeFile):
+		if _, err := ParseOpenListTreePath(treeFile); err != nil {
+			return fmt.Errorf("task %q: tree_file %w", t.ID, err)
+		}
+	}
+	if err := ValidateHTTPAuth(t.HTTPAuth); err != nil {
+		return fmt.Errorf("task %q: %w", t.ID, err)
 	}
 	if strings.TrimSpace(t.SourceDir) == "" {
 		return fmt.Errorf("task %q: source_dir 不能为空", t.ID)
@@ -485,37 +589,31 @@ func validateTree115Task(t TaskConfig) error {
 	if !strings.HasPrefix(t.SourceDir, "/") {
 		return fmt.Errorf("task %q: source_dir %q 必须以 / 开头", t.ID, t.SourceDir)
 	}
-	if strings.TrimSpace(t.URLPrefix) != "" || strings.TrimSpace(t.PrefixTo) != "" || t.WithSign ||
-		strings.TrimSpace(t.HTTPPrefix) != "" || strings.TrimSpace(t.SentinelFile) != "" ||
-		t.SkipSymlinks != nil {
-		return fmt.Errorf("task %q: tree_115 数据源不能配置其他数据源或模式专属字段", t.ID)
+	if t.WithSign || strings.TrimSpace(t.SentinelFile) != "" || t.SkipSymlinks != nil {
+		return fmt.Errorf("task %q: tree_115 数据源不能配置其他数据源专属字段", t.ID)
 	}
 	mode := t.Mode
 	if mode == "" {
-		mode = ModeCD2WebDAV
+		mode = ModeHTTPURL
 	}
-	if !tree115Modes[mode] {
-		return fmt.Errorf("task %q: tree_115 不支持 mode %q（可选 mount_path / cd2_webdav）", t.ID, t.Mode)
+	if !genericModes[mode] {
+		return fmt.Errorf("task %q: tree_115 不支持 mode %q（可选 http_url / raw_path / path_replace）", t.ID, t.Mode)
 	}
-	switch mode {
-	case ModeMountPath:
-		if strings.TrimSpace(t.MountRoot) == "" || !filepath.IsAbs(t.MountRoot) {
-			return fmt.Errorf("task %q: mount_path 模式必须配置绝对路径 mount_root", t.ID)
-		}
-		if t.PublicURL != "" || t.EmbedAuth || strings.TrimSpace(t.WebDAVPrefix) != "" {
-			return fmt.Errorf("task %q: mount_path 模式不能配置 public_url / embed_auth / webdav_prefix", t.ID)
-		}
-	case ModeCD2WebDAV:
-		if strings.TrimSpace(t.WebDAVPrefix) == "" || !strings.HasPrefix(t.WebDAVPrefix, "/") {
-			return fmt.Errorf("task %q: cd2_webdav 模式必须配置以 / 开头的 webdav_prefix", t.ID)
-		}
-		if t.PublicURL != "" {
-			if err := validateHTTPURL(t.PublicURL); err != nil {
-				return fmt.Errorf("task %q: public_url %w", t.ID, err)
+	if err := validateGenericOutputMode(t, mode, true); err != nil {
+		return err
+	}
+	if IsHTTPTreeFile(treeFile) && t.Download.Enable && !t.HTTPAuth.IsEmpty() {
+		var outHTTP string
+		switch mode {
+		case ModeHTTPURL:
+			outHTTP = strings.TrimSpace(t.PublicURL)
+		case ModePathReplace:
+			if IsHTTPPrefix(t.PrefixTo) {
+				outHTTP = strings.TrimSpace(t.PrefixTo)
 			}
 		}
-		if strings.TrimSpace(t.MountRoot) != "" && !filepath.IsAbs(t.MountRoot) {
-			return fmt.Errorf("task %q: mount_root %q 必须为绝对路径", t.ID, t.MountRoot)
+		if outHTTP != "" && !SameOriginURL(treeFile, outHTTP) {
+			return fmt.Errorf("task %q: 开启伴生下载且配置 http_auth 时，HTTP 目录树与 HTTP 输出前缀必须同源，防止凭据跨站泄漏（不同源请将目录树改为本地路径或 openlist://）", t.ID)
 		}
 	}
 	return nil
@@ -528,9 +626,7 @@ func validateLocalFSTask(t TaskConfig) error {
 	if !filepath.IsAbs(t.SourceDir) {
 		return fmt.Errorf("task %q: local_fs 数据源 source_dir %q 必须为本地绝对路径", t.ID, t.SourceDir)
 	}
-	if strings.TrimSpace(t.TreeFile) != "" || strings.TrimSpace(t.MountRoot) != "" ||
-		strings.TrimSpace(t.WebDAVPrefix) != "" || t.EmbedAuth ||
-		strings.TrimSpace(t.PublicURL) != "" || strings.TrimSpace(t.URLPrefix) != "" || t.WithSign {
+	if strings.TrimSpace(t.TreeFile) != "" || !t.HTTPAuth.IsEmpty() || t.WithSign {
 		return fmt.Errorf("task %q: local_fs 数据源不能配置其他数据源专属字段", t.ID)
 	}
 	if strings.TrimSpace(t.SentinelFile) != "" && !filepath.IsAbs(t.SentinelFile) {
@@ -540,23 +636,56 @@ func validateLocalFSTask(t TaskConfig) error {
 	if mode == "" {
 		mode = ModeHTTPURL
 	}
-	if !localFSModes[mode] {
-		return fmt.Errorf("task %q: local_fs 不支持 mode %q（可选 http_url / local_path）", t.ID, t.Mode)
+	if !genericModes[mode] {
+		return fmt.Errorf("task %q: local_fs 不支持 mode %q（可选 http_url / raw_path / path_replace）", t.ID, t.Mode)
 	}
+	return validateGenericOutputMode(t, mode, false)
+}
+
+func validateGenericOutputMode(t TaskConfig, mode string, requireSlashURLPrefix bool) error {
 	switch mode {
 	case ModeHTTPURL:
-		if strings.TrimSpace(t.HTTPPrefix) == "" {
-			return fmt.Errorf("task %q: http_url 模式必须配置 http_prefix", t.ID)
+		if strings.TrimSpace(t.PublicURL) == "" {
+			return fmt.Errorf("task %q: http_url 模式必须配置 public_url", t.ID)
 		}
-		if err := validateHTTPURL(t.HTTPPrefix); err != nil {
-			return fmt.Errorf("task %q: http_prefix %w", t.ID, err)
+		if err := ValidateHTTPPrefixURL(t.PublicURL); err != nil {
+			return fmt.Errorf("task %q: public_url %w", t.ID, err)
 		}
-		if strings.TrimSpace(t.PrefixTo) != "" {
-			return fmt.Errorf("task %q: http_url 模式不能配置 prefix_to", t.ID)
+		if strings.TrimSpace(t.URLPrefix) != "" || strings.TrimSpace(t.PrefixTo) != "" {
+			return fmt.Errorf("task %q: http_url 模式不能配置 url_prefix / prefix_to", t.ID)
 		}
-	case ModeLocalPath:
-		if strings.TrimSpace(t.HTTPPrefix) != "" {
-			return fmt.Errorf("task %q: local_path 模式不能配置 http_prefix", t.ID)
+	case ModeRawPath:
+		if strings.TrimSpace(t.PublicURL) != "" || strings.TrimSpace(t.URLPrefix) != "" || strings.TrimSpace(t.PrefixTo) != "" {
+			return fmt.Errorf("task %q: raw_path 模式不能配置 public_url / url_prefix / prefix_to", t.ID)
+		}
+	case ModePathReplace:
+		if strings.TrimSpace(t.PublicURL) != "" {
+			return fmt.Errorf("task %q: path_replace 模式不能配置 public_url", t.ID)
+		}
+		if up := strings.TrimSpace(t.URLPrefix); up != "" {
+			if requireSlashURLPrefix && !strings.HasPrefix(up, "/") {
+				return fmt.Errorf("task %q: url_prefix %q 必须以 / 开头", t.ID, t.URLPrefix)
+			}
+			var normSrc, normUp string
+			if requireSlashURLPrefix {
+				normSrc = path.Clean(strings.TrimSpace(t.SourceDir))
+				normUp = path.Clean(up)
+			} else {
+				normSrc = filepath.ToSlash(filepath.Clean(strings.TrimSpace(t.SourceDir)))
+				normUp = filepath.ToSlash(filepath.Clean(up))
+			}
+			trimUp := strings.TrimRight(normUp, "/")
+			matched := (trimUp == "" && strings.HasPrefix(normSrc, "/")) ||
+				normSrc == trimUp ||
+				strings.HasPrefix(normSrc, trimUp+"/")
+			if !matched {
+				return fmt.Errorf("task %q: url_prefix %q 必须为 source_dir %q 的前缀（或留空默认替换 source_dir）", t.ID, t.URLPrefix, t.SourceDir)
+			}
+		}
+		if pt := strings.TrimSpace(t.PrefixTo); IsHTTPPrefix(pt) {
+			if err := ValidateHTTPPrefixURL(pt); err != nil {
+				return fmt.Errorf("task %q: prefix_to %w", t.ID, err)
+			}
 		}
 	}
 	return nil
@@ -576,12 +705,6 @@ func (c *Config) Normalize() {
 	}
 	if c.Alist.WaitTime < 0 {
 		c.Alist.WaitTime = 0
-	}
-
-	c.CD2.WebDAVURL = NormalizeBaseURL(c.CD2.WebDAVURL)
-	c.CD2.Username = strings.TrimSpace(c.CD2.Username)
-	if c.CD2.WaitTime < 0 {
-		c.CD2.WaitTime = 0
 	}
 
 	for i := range c.Tasks {
@@ -608,33 +731,36 @@ func (c *Config) Normalize() {
 			t.TargetDir = filepath.Clean(t.TargetDir)
 		}
 
-		// 仅 openlist 数据源兼容旧版 mode: local_path -> path_replace；
-		// local_fs 下的 local_path 是独立模式，不能改写。
-		if t.SourceType == SourceOpenList && t.Mode == ModeLocalPath {
+		// 仅 openlist 数据源兼容旧版 mode: local_path -> path_replace。
+		if t.SourceType == SourceOpenList && t.Mode == "local_path" {
 			t.Mode = ModePathReplace
 		}
 		if t.Mode == "" {
 			switch t.SourceType {
 			case SourceOpenList:
 				t.Mode = ModeAlistURL
-			case SourceTree115:
-				t.Mode = ModeCD2WebDAV
-			case SourceLocalFS:
+			default:
 				t.Mode = ModeHTTPURL
 			}
 		}
 
 		t.PublicURL = strings.TrimRight(strings.TrimSpace(t.PublicURL), "/")
+		if t.SourceType == SourceOpenList {
+			t.URLPrefix = strings.TrimSpace(t.URLPrefix)
+			t.PrefixTo = strings.TrimSpace(t.PrefixTo)
+		} else {
+			isLocal := t.SourceType == SourceLocalFS
+			t.URLPrefix = cleanGenericPathPrefix(t.URLPrefix, isLocal)
+			t.PrefixTo = cleanGenericPathPrefix(t.PrefixTo, isLocal)
+		}
 		t.TreeFile = strings.TrimSpace(t.TreeFile)
-		t.MountRoot = strings.TrimSpace(t.MountRoot)
-		if t.MountRoot != "" {
-			t.MountRoot = filepath.Clean(t.MountRoot)
+		if t.HTTPAuth != nil {
+			t.HTTPAuth.Username = strings.TrimSpace(t.HTTPAuth.Username)
+			t.HTTPAuth.Header = strings.TrimSpace(t.HTTPAuth.Header)
+			if t.HTTPAuth.IsEmpty() {
+				t.HTTPAuth = nil
+			}
 		}
-		t.WebDAVPrefix = strings.TrimSpace(t.WebDAVPrefix)
-		if strings.HasPrefix(t.WebDAVPrefix, "/") {
-			t.WebDAVPrefix = path.Clean(t.WebDAVPrefix)
-		}
-		t.HTTPPrefix = strings.TrimRight(strings.TrimSpace(t.HTTPPrefix), "/")
 		t.SentinelFile = strings.TrimSpace(t.SentinelFile)
 		if t.SentinelFile != "" {
 			t.SentinelFile = filepath.Clean(t.SentinelFile)

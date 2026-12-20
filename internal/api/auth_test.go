@@ -37,7 +37,7 @@ func newTestServerWithAuth(t *testing.T) (*Server, string, *app.App) {
 			SourceType: config.SourceLocalFS,
 			SourceDir:  nasDir,
 			TargetDir:  filepath.Join(dir, "out"),
-			Mode:       config.ModeLocalPath,
+			Mode:       config.ModeRawPath,
 		}},
 	}
 	if err := config.Save(cfgPath, cfg); err != nil {
@@ -339,21 +339,25 @@ func TestAuthSkipSetupAndSourcesTestEndpoint(t *testing.T) {
 
 	dir := t.TempDir()
 	treeFile := filepath.Join(dir, "tree.txt")
-	_ = os.WriteFile(treeFile, []byte("|——media\n| |——a.mkv\n"), 0o644)
+	treeData := []byte("|——media\n| |——a.mkv\n")
+	_ = os.WriteFile(treeFile, treeData, 0o644)
 
-	cd2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpTreeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if !ok || u != "davuser" || p != "davpass" {
+		if !ok || u != "treeuser" || p != "treepass" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		w.WriteHeader(http.StatusMultiStatus)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(treeData)
 	}))
-	defer cd2.Close()
+	defer httpTreeSrv.Close()
 
-	var foreignAuth, foreignToken string
+	var foreignToken string
 	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		foreignAuth = r.Header.Get("Authorization")
 		foreignToken = r.Header.Get("Authorization")
 		if r.URL.Path == "/api/me" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"base_path": ""}})
@@ -368,46 +372,98 @@ func TestAuthSkipSetupAndSourcesTestEndpoint(t *testing.T) {
 		case "/api/me":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"base_path": ""}})
 		case "/api/fs/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": map[string]any{"content": []any{map[string]any{"name": "a.mkv"}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": map[string]any{
+					"content": []any{
+						map[string]any{"name": "a.mkv", "size": 100},
+						map[string]any{"name": "export_2026_目录树.txt", "size": len(treeData), "sign": "tree-sign"},
+					},
+				},
+			})
+		case "/d/115/export_2026_目录树.txt":
+			if r.URL.Query().Get("sign") != "tree-sign" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write(treeData)
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer savedOpenList.Close()
 
-	// 先通过 HTTP 更新 CD2 与 Alist 配置，避免直接修改 shallow copy
+	// 通过 HTTP 更新全局 Alist 配置
 	wCfg := doReq(h, http.MethodGet, "/api/config", "", nil, nil)
 	var cfg config.Config
 	_ = json.Unmarshal(wCfg.Body.Bytes(), &cfg)
 	cfg.Alist = config.AlistConfig{BaseURL: savedOpenList.URL, Token: "secret-alist-tok"}
-	cfg.CD2 = config.CD2Config{WebDAVURL: cd2.URL + "/dav", Username: "davuser", Password: "davpass"}
 	rawCfg, _ := json.Marshal(cfg)
 	if wPut := doReq(h, http.MethodPut, "/api/config", string(rawCfg), nil, nil); wPut.Code != http.StatusOK {
 		t.Fatalf("保存全局测试配置失败: %d %s", wPut.Code, wPut.Body.String())
 	}
 
-	// 同源 saved 测试成功
+	// 1) 本地目录树探测成功 & 未匹配前缀报错
 	wTree := doReq(h, http.MethodPost, "/api/sources/test",
-		`{"source_type":"tree_115","mode":"cd2_webdav","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/media","webdav_prefix":"/115","use_saved":true}`,
+		`{"source_type":"tree_115","mode":"http_url","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/media","public_url":"http://192.168.1.10:8090/media"}`,
 		nil, nil)
-	if wTree.Code != http.StatusOK || !strings.Contains(wTree.Body.String(), "WebDAV") {
-		t.Fatalf("tree_115 测试端点异常: %d %s", wTree.Code, wTree.Body.String())
+	if wTree.Code != http.StatusOK || !strings.Contains(wTree.Body.String(), `"source_kind":"local"`) {
+		t.Fatalf("本地 tree_115 测试端点异常: %d %s", wTree.Code, wTree.Body.String())
 	}
 	wBadPrefix := doReq(h, http.MethodPost, "/api/sources/test",
-		`{"source_type":"tree_115","mode":"cd2_webdav","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/missing","webdav_prefix":"/115","use_saved":true}`,
+		`{"source_type":"tree_115","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/missing"}`,
 		nil, nil)
 	if wBadPrefix.Code != http.StatusBadRequest || !strings.Contains(wBadPrefix.Body.String(), "/missing") {
 		t.Fatalf("应拒绝目录树中未匹配的前缀: %d %s", wBadPrefix.Code, wBadPrefix.Body.String())
 	}
 
-	// 不同源的第三方 URL + use_saved=true 不得发送已保存 Alist Token 或 CD2 Basic Auth
+	// 2) HTTP 目录树带鉴权探测成功
+	wHTTPTree := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","tree_file":`+jsonStr(httpTreeSrv.URL+"/tree.txt")+`,"source_dir":"/media","http_auth":{"username":"treeuser","password":"treepass"}}`,
+		nil, nil)
+	if wHTTPTree.Code != http.StatusOK || !strings.Contains(wHTTPTree.Body.String(), `"source_kind":"http"`) {
+		t.Fatalf("HTTP tree_115 测试端点异常: %d %s", wHTTPTree.Code, wHTTPTree.Body.String())
+	}
+
+	// 3) openlist:// 目录树复用已保存 Alist 连接自动挑最新并带签名下载
+	wOLTree := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","tree_file":"openlist:///115/export_*_目录树.txt","source_dir":"/media","use_saved":true}`,
+		nil, nil)
+	if wOLTree.Code != http.StatusOK || !strings.Contains(wOLTree.Body.String(), `"source_kind":"openlist"`) {
+		t.Fatalf("openlist:// tree_115 测试端点异常: %d %s", wOLTree.Code, wOLTree.Body.String())
+	}
+
+	// 3.1) tree_115 http_url 模式缺/非法 public_url、仅填 password 的 http_auth 及非法 openlist base_url 均应拒绝
+	wMissingPub := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","mode":"http_url","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/media","public_url":""}`,
+		nil, nil)
+	if wMissingPub.Code != http.StatusBadRequest || !strings.Contains(wMissingPub.Body.String(), "public_url") {
+		t.Fatalf("tree_115 http_url 缺少 public_url 应报错: %d %s", wMissingPub.Code, wMissingPub.Body.String())
+	}
+	wQueryPub := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","mode":"http_url","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/media","public_url":"http://192.168.1.10:8090/media?token=1"}`,
+		nil, nil)
+	if wQueryPub.Code != http.StatusBadRequest || !strings.Contains(wQueryPub.Body.String(), "public_url") {
+		t.Fatalf("tree_115 http_url 带查询串 public_url 应报错: %d %s", wQueryPub.Code, wQueryPub.Body.String())
+	}
+	wBadAuth := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","tree_file":`+jsonStr(treeFile)+`,"source_dir":"/media","http_auth":{"password":"only"}}`,
+		nil, nil)
+	if wBadAuth.Code != http.StatusBadRequest || !strings.Contains(wBadAuth.Body.String(), "http_auth.username") {
+		t.Fatalf("仅填 http_auth.password 应报错: %d %s", wBadAuth.Code, wBadAuth.Body.String())
+	}
+	wBadBase := doReq(h, http.MethodPost, "/api/sources/test",
+		`{"source_type":"tree_115","tree_file":"openlist:///115/export_*_目录树.txt","source_dir":"/media","base_url":"ftp://bad.example","token":"tok"}`,
+		nil, nil)
+	if wBadBase.Code != http.StatusBadRequest || !strings.Contains(wBadBase.Body.String(), "base_url") {
+		t.Fatalf("openlist:// 非法 base_url 应报错: %d %s", wBadBase.Code, wBadBase.Body.String())
+	}
+
+	// 4) 不同源的第三方 URL + use_saved=true 不得发送已保存 Alist Token
 	_ = doReq(h, http.MethodPost, "/api/sources/test",
 		`{"source_type":"openlist","base_url":`+jsonStr(foreign.URL)+`,"use_saved":true}`, nil, nil)
 	if foreignToken != "" {
 		t.Fatalf("use_saved=true 不得向非配置主机发送已保存 Token: %q", foreignToken)
-	}
-	_ = doReq(h, http.MethodPost, "/api/sources/test",
-		`{"source_type":"cd2","webdav_url":`+jsonStr(foreign.URL+"/dav")+`,"use_saved":true}`, nil, nil)
-	if foreignAuth != "" {
-		t.Fatalf("use_saved=true 不得向非配置主机发送已保存 Basic Auth: %q", foreignAuth)
 	}
 
 	// OpenList 携带 source_dir 时验证目录探测

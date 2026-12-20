@@ -8,7 +8,6 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -50,7 +49,6 @@ type App struct {
 	mu           sync.RWMutex
 	cfg          *config.Config
 	alistClient  *alist.Client
-	cd2Throttler *source.Throttler
 	dlHTTPClient *http.Client
 	runner       *strm.Runner
 
@@ -80,7 +78,7 @@ func New(cfgPath string, log *slog.Logger) (*App, error) {
 	a := &App{
 		cfgPath:      cfgPath,
 		log:          log,
-		dlHTTPClient: &http.Client{Timeout: 10 * time.Minute},
+		dlHTTPClient: source.NewHTTPClient(10 * time.Minute),
 		runner:       strm.New(),
 		sched:        cron.New(cron.WithSeconds()),
 		entries:      map[string]cron.EntryID{},
@@ -94,13 +92,12 @@ func New(cfgPath string, log *slog.Logger) (*App, error) {
 	return a, nil
 }
 
-// applyConfig 用新配置重建客户端、限速器与调度。
+// applyConfig 用新配置重建客户端与调度。
 func (a *App) applyConfig(cfg *config.Config) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.cfg = cfg
 	a.alistClient = alist.New(cfg.Alist.BaseURL, cfg.Alist.Token, cfg.Alist.WaitTime, cfg.Alist.UserAgent)
-	a.cd2Throttler = source.NewThrottler(cfg.CD2.WaitTime)
 
 	for _, id := range a.entries {
 		a.sched.Remove(id)
@@ -145,9 +142,7 @@ func (a *App) applyConfig(cfg *config.Config) {
 
 func buildSource(
 	alistClient *alist.Client,
-	cd2Throttler *source.Throttler,
 	dlClient *http.Client,
-	cd2Cfg config.CD2Config,
 	task config.TaskConfig,
 	log *slog.Logger,
 ) (source.Source, error) {
@@ -155,7 +150,11 @@ func buildSource(
 	case config.SourceOpenList:
 		return source.NewOpenListSource(alistClient, dlClient, task, log), nil
 	case config.SourceTree115:
-		return source.NewTree115Source(cd2Cfg, cd2Throttler, dlClient, task, log), nil
+		var olClient *alist.Client
+		if config.IsOpenListTreeFile(task.TreeFile) {
+			olClient = alistClient
+		}
+		return source.NewTree115Source(olClient, dlClient, task), nil
 	case config.SourceLocalFS:
 		return source.NewLocalFSSource(task, log), nil
 	default:
@@ -163,13 +162,67 @@ func buildSource(
 	}
 }
 
+type baselineKeyVersion int
+
+const (
+	baselineKeyCurrent baselineKeyVersion = iota
+	baselineKeyV3OpenList
+	baselineKeyV2OpenList
+)
+
 // baselineKey 计算多数据源基线配置指纹；仅纳入影响扫描范围或产物映射的字段。
 // 名称、cron、启用状态、并发数、覆盖/删除策略、认证凭据、UA、限速、哨兵文件与符号链接开关不纳入指纹。
-func baselineKey(alistCfg config.AlistConfig, cd2Cfg config.CD2Config, t config.TaskConfig) uint64 {
-	return baselineKeyForVersion(alistCfg, cd2Cfg, t, false)
+func baselineKey(alistCfg config.AlistConfig, t config.TaskConfig) uint64 {
+	return baselineKeyForVersion(alistCfg, t, baselineKeyCurrent)
 }
 
-func baselineKeyForVersion(alistCfg config.AlistConfig, cd2Cfg config.CD2Config, t config.TaskConfig, legacyOpenList bool) uint64 {
+func normalizeGenericOutputForBaseline(t *config.TaskConfig) {
+	if t.Mode == "" {
+		t.Mode = config.ModeHTTPURL
+	}
+	switch t.Mode {
+	case config.ModeHTTPURL:
+		t.PublicURL = strings.TrimRight(strings.TrimSpace(t.PublicURL), "/")
+		t.URLPrefix = ""
+		t.PrefixTo = ""
+		encode := t.EncodeEnabled()
+		t.URLEncode = &encode
+	case config.ModeRawPath:
+		t.PublicURL = ""
+		t.URLPrefix = ""
+		t.PrefixTo = ""
+		t.URLEncode = nil
+	case config.ModePathReplace:
+		t.PublicURL = ""
+		isLocal := t.SourceType == config.SourceLocalFS
+		t.URLPrefix = normalizeGenericPathPrefixForBaseline(t.URLPrefix, isLocal)
+		if t.URLPrefix != "" && t.URLPrefix == t.SourceDir {
+			t.URLPrefix = ""
+		}
+		t.PrefixTo = normalizeGenericPathPrefixForBaseline(t.PrefixTo, isLocal)
+		encode := t.PathReplaceEncodeEnabled()
+		t.URLEncode = &encode
+	}
+}
+
+func normalizeGenericPathPrefixForBaseline(raw string, isLocalFS bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if config.IsHTTPPrefix(s) {
+		return strings.TrimRight(s, "/")
+	}
+	if isLocalFS {
+		return filepath.Clean(s)
+	}
+	if strings.HasPrefix(s, "/") {
+		return path.Clean(s)
+	}
+	return strings.TrimRight(s, "/")
+}
+
+func baselineKeyForVersion(alistCfg config.AlistConfig, t config.TaskConfig, version baselineKeyVersion) uint64 {
 	srcType := t.EffectiveSourceType()
 	t.SourceType = srcType
 	t.TargetDir = strings.TrimSpace(t.TargetDir)
@@ -184,28 +237,21 @@ func baselineKeyForVersion(alistCfg config.AlistConfig, cd2Cfg config.CD2Config,
 	t.Overwrite = false
 	t.SyncDelete = false
 	t.MinVideosForDelete = 0
+	t.HTTPAuth = nil
 	t.SentinelFile = ""
 	t.SkipSymlinks = nil
 	alistCfg.WaitTime = 0
 	alistCfg.Token = ""
 	alistCfg.UserAgent = ""
-	cd2Cfg.Username = ""
-	cd2Cfg.Password = ""
-	cd2Cfg.WaitTime = 0
 
 	switch srcType {
 	case config.SourceOpenList:
-		cd2Cfg = config.CD2Config{}
 		alistCfg.BaseURL = config.NormalizeBaseURL(alistCfg.BaseURL)
 		t.SourceDir = strings.TrimSpace(t.SourceDir)
 		if strings.HasPrefix(t.SourceDir, "/") {
 			t.SourceDir = path.Clean(t.SourceDir)
 		}
 		t.TreeFile = ""
-		t.MountRoot = ""
-		t.WebDAVPrefix = ""
-		t.EmbedAuth = false
-		t.HTTPPrefix = ""
 		if t.Mode == "" {
 			t.Mode = config.ModeAlistURL
 		}
@@ -225,66 +271,32 @@ func baselineKeyForVersion(alistCfg config.AlistConfig, cd2Cfg config.CD2Config,
 		}
 
 	case config.SourceTree115:
-		alistCfg = config.AlistConfig{}
 		t.TreeFile = strings.TrimSpace(t.TreeFile)
+		if config.IsOpenListTreeFile(t.TreeFile) {
+			alistCfg.BaseURL = config.NormalizeBaseURL(alistCfg.BaseURL)
+		} else {
+			alistCfg = config.AlistConfig{}
+			if config.IsHTTPTreeFile(t.TreeFile) {
+				// 忽略 URL 中的认证凭据与临时签名查询串，避免仅刷新凭据导致基线失效。
+				t.TreeFile = source.SanitizeURLForLog(t.TreeFile)
+			}
+		}
 		t.SourceDir = strings.TrimSpace(t.SourceDir)
 		if strings.HasPrefix(t.SourceDir, "/") {
 			t.SourceDir = path.Clean(t.SourceDir)
 		}
-		t.MountRoot = strings.TrimSpace(t.MountRoot)
-		if t.MountRoot != "" {
-			t.MountRoot = filepath.Clean(t.MountRoot)
-		}
-		t.URLPrefix = ""
-		t.PrefixTo = ""
 		t.WithSign = false
-		t.HTTPPrefix = ""
-		if t.Mode == "" {
-			t.Mode = config.ModeCD2WebDAV
-		}
-		if t.Mode == config.ModeCD2WebDAV {
-			cd2Cfg.WebDAVURL = config.NormalizeBaseURL(cd2Cfg.WebDAVURL)
-			t.PublicURL = strings.TrimRight(strings.TrimSpace(t.PublicURL), "/")
-			t.WebDAVPrefix = strings.TrimSpace(t.WebDAVPrefix)
-			if strings.HasPrefix(t.WebDAVPrefix, "/") {
-				t.WebDAVPrefix = path.Clean(t.WebDAVPrefix)
-			}
-			encode := t.EncodeEnabled()
-			t.URLEncode = &encode
-		} else {
-			cd2Cfg = config.CD2Config{}
-			t.PublicURL = ""
-			t.WebDAVPrefix = ""
-			t.EmbedAuth = false
-			t.URLEncode = nil
-		}
+		normalizeGenericOutputForBaseline(&t)
 
 	case config.SourceLocalFS:
 		alistCfg = config.AlistConfig{}
-		cd2Cfg = config.CD2Config{}
 		t.SourceDir = strings.TrimSpace(t.SourceDir)
 		if t.SourceDir != "" {
 			t.SourceDir = filepath.Clean(t.SourceDir)
 		}
 		t.TreeFile = ""
-		t.MountRoot = ""
-		t.WebDAVPrefix = ""
-		t.EmbedAuth = false
-		t.PublicURL = ""
-		t.URLPrefix = ""
 		t.WithSign = false
-		if t.Mode == "" {
-			t.Mode = config.ModeHTTPURL
-		}
-		if t.Mode == config.ModeHTTPURL {
-			t.HTTPPrefix = strings.TrimRight(strings.TrimSpace(t.HTTPPrefix), "/")
-			t.PrefixTo = ""
-			encode := t.EncodeEnabled()
-			t.URLEncode = &encode
-		} else {
-			t.HTTPPrefix = ""
-			t.URLEncode = nil
-		}
+		normalizeGenericOutputForBaseline(&t)
 	}
 
 	// 规范化后缀列表与伴生下载配置，避免等价书写或无关开关差异导致指纹漂移。
@@ -303,12 +315,16 @@ func baselineKeyForVersion(alistCfg config.AlistConfig, cd2Cfg config.CD2Config,
 		OtherExt: dlExts,
 	}
 
-	var payload any = struct {
-		Alist config.AlistConfig `yaml:"alist"`
-		CD2   config.CD2Config   `yaml:"cd2"`
-		Task  config.TaskConfig  `yaml:"task"`
-	}{alistCfg, cd2Cfg, t}
-	if legacyOpenList {
+	var payload any
+	switch version {
+	case baselineKeyV3OpenList:
+		// v3.x 序列化结构包含无 omitempty 的 cd2 字段（输出 cd2: {}），保留兼容以平滑迁移 openlist 基线。
+		payload = struct {
+			Alist config.AlistConfig `yaml:"alist"`
+			CD2   struct{}           `yaml:"cd2"`
+			Task  config.TaskConfig  `yaml:"task"`
+		}{Alist: alistCfg, Task: t}
+	case baselineKeyV2OpenList:
 		// v2 的 YAML 字段顺序和空值也参与哈希，保留原始结构以兼容旧快照。
 		type legacyTask struct {
 			ID          string                `yaml:"id"`
@@ -339,6 +355,11 @@ func baselineKeyForVersion(alistCfg config.AlistConfig, cd2Cfg config.CD2Config,
 			URLEncode: t.URLEncode, WithSign: t.WithSign, VideoExts: t.VideoExts,
 			OnlyNew: t.OnlyNew, Download: t.Download,
 		}}
+	default:
+		payload = struct {
+			Alist config.AlistConfig `yaml:"alist"`
+			Task  config.TaskConfig  `yaml:"task"`
+		}{alistCfg, t}
 	}
 	data, _ := yaml.Marshal(payload)
 	h := fnv.New64a()
@@ -374,6 +395,7 @@ func (a *App) cloneConfigLocked() config.Config {
 		t.Enabled = copyBoolPtr(t.Enabled)
 		t.URLEncode = copyBoolPtr(t.URLEncode)
 		t.SkipSymlinks = copyBoolPtr(t.SkipSymlinks)
+		t.HTTPAuth = t.HTTPAuth.Clone()
 		if len(t.VideoExts) > 0 {
 			t.VideoExts = append([]string(nil), t.VideoExts...)
 		}
@@ -436,14 +458,12 @@ func (a *App) NextRuns() map[string]time.Time {
 }
 
 type preparedRun struct {
-	alistCfg     config.AlistConfig
-	cd2Cfg       config.CD2Config
-	task         config.TaskConfig
-	alistClient  *alist.Client
-	cd2Throttler *source.Throttler
-	dlClient     *http.Client
-	runner       *strm.Runner
-	status       *TaskStatus
+	alistCfg    config.AlistConfig
+	task        config.TaskConfig
+	alistClient *alist.Client
+	dlClient    *http.Client
+	runner      *strm.Runner
+	status      *TaskStatus
 }
 
 // prepareTask 同步校验任务状态并原子占位 Running=true 与 wg.Add(1)，防止并发触发 TOCTOU 或与 Close 竞态。
@@ -479,15 +499,15 @@ func (a *App) prepareTask(taskID string) (preparedRun, error) {
 	a.statusMu.Unlock()
 
 	a.wg.Add(1)
+	taskCopy := *t
+	taskCopy.HTTPAuth = t.HTTPAuth.Clone()
 	return preparedRun{
-		alistCfg:     a.cfg.Alist,
-		cd2Cfg:       a.cfg.CD2,
-		task:         *t,
-		alistClient:  a.alistClient,
-		cd2Throttler: a.cd2Throttler,
-		dlClient:     a.dlHTTPClient,
-		runner:       a.runner,
-		status:       st,
+		alistCfg:    a.cfg.Alist,
+		task:        taskCopy,
+		alistClient: a.alistClient,
+		dlClient:    a.dlHTTPClient,
+		runner:      a.runner,
+		status:      st,
 	}, nil
 }
 
@@ -497,7 +517,7 @@ func (a *App) saveBaselineIfCurrent(taskID string, key uint64, entries []string)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	cur := a.cfg.Task(taskID)
-	if cur == nil || !cur.OnlyNew || baselineKey(a.cfg.Alist, a.cfg.CD2, *cur) != key {
+	if cur == nil || !cur.OnlyNew || baselineKey(a.cfg.Alist, *cur) != key {
 		return nil
 	}
 	return a.baselines.Save(taskID, key, entries)
@@ -532,7 +552,7 @@ func (a *App) executeTask(ctx context.Context, prep preparedRun) (stats *strm.St
 		}
 	}()
 
-	src, err := buildSource(prep.alistClient, prep.cd2Throttler, prep.dlClient, prep.cd2Cfg, prep.task, log)
+	src, err := buildSource(prep.alistClient, prep.dlClient, prep.task, log)
 	if err != nil {
 		return nil, err
 	}
@@ -540,10 +560,13 @@ func (a *App) executeTask(ctx context.Context, prep preparedRun) (stats *strm.St
 	var baseline []string
 	var key uint64
 	if prep.task.OnlyNew {
-		key = baselineKey(prep.alistCfg, prep.cd2Cfg, prep.task)
+		key = baselineKey(prep.alistCfg, prep.task)
 		keys := []uint64{key}
 		if prep.task.EffectiveSourceType() == config.SourceOpenList {
-			keys = append(keys, baselineKeyForVersion(prep.alistCfg, prep.cd2Cfg, prep.task, true))
+			keys = append(keys,
+				baselineKeyForVersion(prep.alistCfg, prep.task, baselineKeyV3OpenList),
+				baselineKeyForVersion(prep.alistCfg, prep.task, baselineKeyV2OpenList),
+			)
 		}
 		if old, ok := a.baselines.Load(prep.task.ID, keys...); ok {
 			baseline = old
@@ -613,20 +636,16 @@ func (a *App) Statuses() map[string]TaskStatus {
 
 // SourceTestRequest 描述统一源连通性测试请求参数。
 type SourceTestRequest struct {
-	SourceType   string `json:"source_type"`
-	Mode         string `json:"mode"`
-	BaseURL      string `json:"base_url"`
-	Token        string `json:"token"`
-	UserAgent    string `json:"user_agent"`
-	WebDAVURL    string `json:"webdav_url"`
-	Username     string `json:"username"`
-	Password     string `json:"password"`
-	WebDAVPrefix string `json:"webdav_prefix"`
-	PublicURL    string `json:"public_url"`
-	TreeFile     string `json:"tree_file"`
-	MountRoot    string `json:"mount_root"`
-	SourceDir    string `json:"source_dir"`
-	SentinelFile string `json:"sentinel_file"`
+	SourceType   string                 `json:"source_type"`
+	Mode         string                 `json:"mode"`
+	BaseURL      string                 `json:"base_url"`
+	Token        string                 `json:"token"`
+	UserAgent    string                 `json:"user_agent"`
+	TreeFile     string                 `json:"tree_file"`
+	HTTPAuth     *config.HTTPAuthConfig `json:"http_auth,omitempty"`
+	PublicURL    string                 `json:"public_url"`
+	SourceDir    string                 `json:"source_dir"`
+	SentinelFile string                 `json:"sentinel_file"`
 }
 
 // SourceTestResult 返回源探测诊断结果。
@@ -644,14 +663,18 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 		if baseURL == "" {
 			return nil, fmt.Errorf("base_url 不能为空")
 		}
-		if u, err := url.Parse(baseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("base_url 非法，必须为有效的 http(s) 地址")
+		if err := config.ValidateHTTPURL(baseURL); err != nil {
+			return nil, fmt.Errorf("base_url 非法，%w", err)
 		}
 		token := strings.TrimSpace(req.Token)
 		if token == "" {
 			return nil, fmt.Errorf("token 不能为空")
 		}
-		c := alist.New(baseURL, token, 0, strings.TrimSpace(req.UserAgent))
+		ua := strings.TrimSpace(req.UserAgent)
+		if ua == "" {
+			ua = config.DefaultUserAgent
+		}
+		c := alist.New(baseURL, token, 0, ua)
 		bp, err := c.Me(ctx)
 		if err != nil {
 			return nil, err
@@ -676,66 +699,80 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 			Details: details,
 		}, nil
 
-	case "cd2":
-		statusCode, err := testWebDAVEndpoint(ctx, req.WebDAVURL, req.Username, req.Password)
-		if err != nil {
-			return nil, err
-		}
-		return &SourceTestResult{
-			Status:  "ok",
-			Message: fmt.Sprintf("CD2 WebDAV 可达 (HTTP %d)", statusCode),
-			Details: map[string]any{"http_status": statusCode},
-		}, nil
-
 	case config.SourceTree115:
+		treeFile := strings.TrimSpace(req.TreeFile)
+		if treeFile == "" {
+			return nil, fmt.Errorf("tree_file 不能为空")
+		}
 		dir := strings.TrimSpace(req.SourceDir)
 		if !strings.HasPrefix(dir, "/") {
 			return nil, fmt.Errorf("source_dir 必须为以 / 开头的树内路径")
 		}
-		p, fi, count, err := source.ProbeTreeFile(ctx, req.TreeFile, dir)
+		if err := config.ValidateHTTPAuth(req.HTTPAuth); err != nil {
+			return nil, err
+		}
+		mode := strings.TrimSpace(req.Mode)
+		pubURL := strings.TrimSpace(req.PublicURL)
+		if mode == config.ModeHTTPURL {
+			if pubURL == "" {
+				return nil, fmt.Errorf("http_url 模式必须配置 public_url")
+			}
+			if err := config.ValidateHTTPPrefixURL(pubURL); err != nil {
+				return nil, fmt.Errorf("public_url %w", err)
+			}
+		} else if pubURL != "" {
+			if err := config.ValidateHTTPPrefixURL(pubURL); err != nil {
+				return nil, fmt.Errorf("public_url %w", err)
+			}
+		}
+
+		var olClient *alist.Client
+		if config.IsOpenListTreeFile(treeFile) {
+			if _, err := config.ParseOpenListTreePath(treeFile); err != nil {
+				return nil, fmt.Errorf("tree_file 非法: %w", err)
+			}
+			baseURL := config.NormalizeBaseURL(req.BaseURL)
+			token := strings.TrimSpace(req.Token)
+			if baseURL == "" || token == "" {
+				return nil, fmt.Errorf("使用 openlist:// 目录树需要先配置全局 OpenList 连接（base_url 与 token）")
+			}
+			if err := config.ValidateHTTPURL(baseURL); err != nil {
+				return nil, fmt.Errorf("base_url 非法，%w", err)
+			}
+			ua := strings.TrimSpace(req.UserAgent)
+			if ua == "" {
+				ua = config.DefaultUserAgent
+			}
+			olClient = alist.New(baseURL, token, 0, ua)
+		}
+
+		probeTask := config.TaskConfig{
+			SourceType: config.SourceTree115,
+			TreeFile:   treeFile,
+			SourceDir:  dir,
+			HTTPAuth:   req.HTTPAuth.Clone(),
+		}
+		probeRes, err := source.ProbeTreeFile(ctx, olClient, source.NewHTTPClient(15*time.Second), probeTask)
 		if err != nil {
 			return nil, err
 		}
-		if count == 0 {
+		if probeRes.Entries == 0 {
 			return nil, fmt.Errorf("目录树中 %s 下没有可扫描条目", path.Clean(dir))
 		}
 		details := map[string]any{
-			"matched_file": p,
-			"size":         fi.Size(),
-			"mod_time":     fi.ModTime().Format(time.RFC3339),
-			"tree_entries": count,
+			"source_kind":  probeRes.SourceKind,
+			"matched_file": probeRes.MatchedFile,
+			"size":         probeRes.Size,
+			"tree_entries": probeRes.Entries,
 		}
-		msg := fmt.Sprintf("已匹配目录树 %s，%s 下有 %d 个可扫描条目", filepath.Base(p), path.Clean(dir), count)
-		if mr := strings.TrimSpace(req.MountRoot); mr != "" {
-			mfi, err := os.Stat(mr)
-			if err != nil || !mfi.IsDir() {
-				return nil, fmt.Errorf("目录树可用，但 mount_root %q 不可读或不是目录", mr)
-			}
-			details["mount_root_ok"] = true
+		if !probeRes.ModTime.IsZero() {
+			details["mod_time"] = probeRes.ModTime.Format(time.RFC3339)
 		}
-		if req.Mode == config.ModeCD2WebDAV {
-			target := strings.TrimSpace(req.PublicURL)
-			u, p := req.Username, req.Password
-			if target == "" {
-				target = strings.TrimSpace(req.WebDAVURL)
-			} else if !source.SameOriginURL(target, req.WebDAVURL) {
-				// 自定义 public_url 若与全局 cd2.webdav_url 不同源，不自动发送全局 Basic Auth 凭据。
-				u, p = "", ""
-			}
-			if target == "" {
-				return nil, fmt.Errorf("请配置 cd2.webdav_url 或任务的 public_url")
-			}
-			probeURL := config.NormalizeBaseURL(target)
-			if strings.HasPrefix(req.WebDAVPrefix, "/") {
-				probeURL += source.EncodePathSegments(path.Clean(req.WebDAVPrefix))
-			}
-			code, err := testWebDAVEndpoint(ctx, probeURL, u, p)
-			if err != nil {
-				return nil, fmt.Errorf("目录树可用，但 WebDAV 探测失败: %w", err)
-			}
-			details["webdav_http_status"] = code
-			msg += fmt.Sprintf("；WebDAV 可达 (HTTP %d)", code)
+		displayName := probeRes.MatchedFile
+		if probeRes.SourceKind == "local" {
+			displayName = filepath.Base(probeRes.MatchedFile)
 		}
+		msg := fmt.Sprintf("已匹配目录树 %s，%s 下有 %d 个可扫描条目", displayName, path.Clean(dir), probeRes.Entries)
 		return &SourceTestResult{
 			Status:  "ok",
 			Message: msg,
@@ -792,54 +829,6 @@ func TestSource(ctx context.Context, req SourceTestRequest) (*SourceTestResult, 
 	default:
 		return nil, fmt.Errorf("不支持的 source_type: %q", req.SourceType)
 	}
-}
-
-func testWebDAVEndpoint(ctx context.Context, rawURL, username, password string) (int, error) {
-	norm := config.NormalizeBaseURL(rawURL)
-	if norm == "" {
-		return 0, fmt.Errorf("webdav_url 不能为空")
-	}
-	u, err := url.Parse(norm)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return 0, fmt.Errorf("webdav_url 非法，必须为有效的 http(s) 地址")
-	}
-	hc := &http.Client{Timeout: 10 * time.Second}
-	tryMethod := func(method string) (int, error) {
-		req, err := http.NewRequestWithContext(ctx, method, norm, nil)
-		if err != nil {
-			return 0, source.SanitizeURLError(err)
-		}
-		if method == "PROPFIND" {
-			req.Header.Set("Depth", "0")
-		}
-		if username != "" {
-			req.SetBasicAuth(username, password)
-		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			return 0, source.SanitizeURLError(err)
-		}
-		_ = resp.Body.Close()
-		return resp.StatusCode, nil
-	}
-
-	code, err := tryMethod("PROPFIND")
-	if err != nil {
-		return 0, err
-	}
-	if code == http.StatusMethodNotAllowed {
-		code, err = tryMethod(http.MethodOptions)
-		if err != nil {
-			return 0, err
-		}
-	}
-	if code == http.StatusUnauthorized || code == http.StatusForbidden {
-		return code, fmt.Errorf("WebDAV 鉴权失败 (HTTP %d)", code)
-	}
-	if code >= 400 {
-		return code, fmt.Errorf("WebDAV 返回错误状态 (HTTP %d)", code)
-	}
-	return code, nil
 }
 
 // TestAlist 用给定连接参数探测 OpenList 服务器（验证令牌与连通性）。

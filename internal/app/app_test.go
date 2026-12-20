@@ -173,11 +173,11 @@ func TestOnlyNewMigratesV2OpenListBaseline(t *testing.T) {
 	legacyAlist.BaseURL = "https://example.invalid"
 	legacyTask.TargetDir = "/tmp/output"
 	const v2FixtureKey uint64 = 9177134808595114652
-	if got := baselineKeyForVersion(legacyAlist, cfg.CD2, legacyTask, true); got != v2FixtureKey {
+	if got := baselineKeyForVersion(legacyAlist, legacyTask, baselineKeyV2OpenList); got != v2FixtureKey {
 		t.Fatalf("v2 基线指纹 = %d，期望 %d", got, v2FixtureKey)
 	}
 
-	legacyKey := baselineKeyForVersion(cfg.Alist, cfg.CD2, cfg.Tasks[0], true)
+	legacyKey := baselineKeyForVersion(cfg.Alist, cfg.Tasks[0], baselineKeyV2OpenList)
 	if err := a.baselines.Save("media", legacyKey, []string{"/media/old.mkv:10"}); err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +185,33 @@ func TestOnlyNewMigratesV2OpenListBaseline(t *testing.T) {
 	runTestTask(t, a, 1)
 	requireSTRM(t, a, "old", false)
 	requireSTRM(t, a, "new", true)
-	currentKey := baselineKey(cfg.Alist, cfg.CD2, cfg.Tasks[0])
+	currentKey := baselineKey(cfg.Alist, cfg.Tasks[0])
 	if entries, ok := a.baselines.Load("media", currentKey); !ok || len(entries) != 2 {
 		t.Fatalf("应在生成增量后保存新版基线，实际 %v", entries)
+	}
+}
+
+func TestOnlyNewMigratesV3OpenListBaseline(t *testing.T) {
+	a, remote, _ := newTestApp(t, true, "")
+	updateTestConfig(t, a, func(cfg *config.Config) {
+		cfg.Tasks[0].VideoExts = []string{".mkv"}
+	})
+	cfg := a.Config()
+	v3Key := baselineKeyForVersion(cfg.Alist, cfg.Tasks[0], baselineKeyV3OpenList)
+	currentKey := baselineKey(cfg.Alist, cfg.Tasks[0])
+	if v3Key == currentKey {
+		t.Fatalf("v3 与 v4 指纹应不同以验证迁移回退路径: %d", v3Key)
+	}
+
+	if err := a.baselines.Save("media", v3Key, []string{"/media/old.mkv:10"}); err != nil {
+		t.Fatal(err)
+	}
+	remote.set("/media", testVideo("old.mkv", 10), testVideo("new.mkv", 20))
+	runTestTask(t, a, 1)
+	requireSTRM(t, a, "old", false)
+	requireSTRM(t, a, "new", true)
+	if entries, ok := a.baselines.Load("media", currentKey); !ok || len(entries) != 2 {
+		t.Fatalf("v3 基线迁移后应保存 v4 基线，实际 %v", entries)
 	}
 }
 
@@ -418,7 +442,6 @@ func TestCronAndConfigLoadingDoNotScanImmediately(t *testing.T) {
 
 func TestBaselineKeyNormalization(t *testing.T) {
 	alistCfg := config.AlistConfig{BaseURL: "https://alist.example.com", Token: "tok"}
-	cd2Cfg := config.CD2Config{WebDAVURL: "http://192.168.1.10:19798/dav", Username: "u1", Password: "p1", WaitTime: 100}
 
 	t1 := config.TaskConfig{
 		ID:        "t1",
@@ -428,17 +451,17 @@ func TestBaselineKeyNormalization(t *testing.T) {
 		URLPrefix: "https://alist.example.com/d/nas",
 		PrefixTo:  "/mnt/nas",
 	}
-	k1 := baselineKey(alistCfg, cd2Cfg, t1)
+	k1 := baselineKey(alistCfg, t1)
 	tr := true
 	t2 := t1
 	t2.URLEncode = &tr
-	if k2 := baselineKey(alistCfg, cd2Cfg, t2); k1 != k2 {
+	if k2 := baselineKey(alistCfg, t2); k1 != k2 {
 		t.Fatalf("URLEncode nil 与 &true 应计算出相同的指纹: %d != %d", k1, k2)
 	}
 
 	t3 := t1
 	t3.PublicURL = "https://public.example.com"
-	if k3 := baselineKey(alistCfg, cd2Cfg, t3); k3 != k1 {
+	if k3 := baselineKey(alistCfg, t3); k3 != k1 {
 		t.Fatalf("path_replace 模式下 public_url 不应影响指纹: %d != %d", k3, k1)
 	}
 
@@ -448,10 +471,10 @@ func TestBaselineKeyNormalization(t *testing.T) {
 		SourceDir: "/movies",
 		TargetDir: "/media/movies",
 	}
-	k4 := baselineKey(alistCfg, cd2Cfg, t4)
+	k4 := baselineKey(alistCfg, t4)
 	t5 := t4
 	t5.URLPrefix = "https://alist.example.com/d/nas"
-	if k5 := baselineKey(alistCfg, cd2Cfg, t5); k5 != k4 {
+	if k5 := baselineKey(alistCfg, t5); k5 != k4 {
 		t.Fatalf("alist_url 模式下 url_prefix 不应影响指纹: %d != %d", k5, k4)
 	}
 
@@ -459,32 +482,52 @@ func TestBaselineKeyNormalization(t *testing.T) {
 	t6.VideoExts = []string{".MP4", " mkv "}
 	t7 := t4
 	t7.VideoExts = []string{".mkv", ".mp4"}
-	if baselineKey(alistCfg, cd2Cfg, t6) != baselineKey(alistCfg, cd2Cfg, t7) {
+	if baselineKey(alistCfg, t6) != baselineKey(alistCfg, t7) {
 		t.Fatal("等价的视频后缀写法应计算出相同指纹")
 	}
 
-	// tree_115: 修改 CD2 密码/限速不应影响指纹，修改 webdav_prefix 应改变指纹
+	// tree_115: 修改 HTTPAuth 或 HTTP URL 中的查询签名/凭据不应影响指纹，修改 public_url 应改变指纹
 	treeTask := config.TaskConfig{
-		ID:           "tree",
-		SourceType:   config.SourceTree115,
-		TreeFile:     "/mnt/115/*_tree.txt",
-		SourceDir:    "/media/电影",
-		TargetDir:    "/strm/115",
-		Mode:         config.ModeCD2WebDAV,
-		WebDAVPrefix: "/115/media/电影",
+		ID:         "tree",
+		SourceType: config.SourceTree115,
+		TreeFile:   "http://u1:p1@192.168.1.10:8090/tree.txt?sign=old",
+		HTTPAuth:   &config.HTTPAuthConfig{Username: "u1", Password: "p1"},
+		SourceDir:  "/media/电影",
+		TargetDir:  "/strm/115",
+		Mode:       config.ModeHTTPURL,
+		PublicURL:  "http://192.168.1.10:19798/dav/115/media/电影",
 	}
-	tk1 := baselineKey(alistCfg, cd2Cfg, treeTask)
-	cd2Other := cd2Cfg
-	cd2Other.Username = "u2"
-	cd2Other.Password = "new-pass"
-	cd2Other.WaitTime = 999
-	if tk2 := baselineKey(alistCfg, cd2Other, treeTask); tk1 != tk2 {
-		t.Fatalf("修改 CD2 认证与限速不应使 tree_115 基线失效: %d != %d", tk1, tk2)
+	tk1 := baselineKey(alistCfg, treeTask)
+	treeTaskAuthChanged := treeTask
+	treeTaskAuthChanged.TreeFile = "http://u2:p2@192.168.1.10:8090/tree.txt?sign=new"
+	treeTaskAuthChanged.HTTPAuth = &config.HTTPAuthConfig{Header: "Bearer fresh"}
+	if tk2 := baselineKey(alistCfg, treeTaskAuthChanged); tk1 != tk2 {
+		t.Fatalf("修改 HTTPAuth 或 URL 凭据不应使 tree_115 基线失效: %d != %d", tk1, tk2)
 	}
 	treeTask2 := treeTask
-	treeTask2.WebDAVPrefix = "/115/other"
-	if tk3 := baselineKey(alistCfg, cd2Cfg, treeTask2); tk1 == tk3 {
-		t.Fatal("修改 webdav_prefix 应使 tree_115 基线失效")
+	treeTask2.PublicURL = "http://192.168.1.10:19798/dav/115/other"
+	if tk3 := baselineKey(alistCfg, treeTask2); tk1 == tk3 {
+		t.Fatal("修改 public_url 应使 tree_115 基线失效")
+	}
+
+	// openlist:// 目录树：更换 alist.base_url 应改变指纹，但仅更换 token 不改变指纹
+	olTree := config.TaskConfig{
+		ID:         "tree-ol",
+		SourceType: config.SourceTree115,
+		TreeFile:   "openlist:///115/目录树/*_目录树.txt",
+		SourceDir:  "/media",
+		TargetDir:  "/strm/115-ol",
+		Mode:       config.ModeRawPath,
+	}
+	ol1 := baselineKey(alistCfg, olTree)
+	alistNewToken := alistCfg
+	alistNewToken.Token = "new-tok"
+	if ol2 := baselineKey(alistNewToken, olTree); ol1 != ol2 {
+		t.Fatal("仅更换 alist.token 不应使 openlist:// 目录树基线失效")
+	}
+	alistOtherHost := config.AlistConfig{BaseURL: "https://other-alist.example.com", Token: "tok"}
+	if ol3 := baselineKey(alistOtherHost, olTree); ol1 == ol3 {
+		t.Fatal("更换 alist.base_url 应使 openlist:// 目录树基线失效")
 	}
 
 	// local_fs: 修改 sentinel_file / skip_symlinks 不应影响指纹
@@ -494,16 +537,33 @@ func TestBaselineKeyNormalization(t *testing.T) {
 		SourceDir:    "/mnt/nas/movies",
 		TargetDir:    "/strm/nas",
 		Mode:         config.ModeHTTPURL,
-		HTTPPrefix:   "http://192.168.1.20:8090/movies",
+		PublicURL:    "http://192.168.1.20:8090/movies",
 		SentinelFile: "/mnt/nas/movies/.mounted",
 	}
-	lk1 := baselineKey(alistCfg, cd2Cfg, localTask)
+	lk1 := baselineKey(alistCfg, localTask)
 	noSkip := false
 	localTask2 := localTask
 	localTask2.SentinelFile = "/mnt/nas/movies/.other"
 	localTask2.SkipSymlinks = &noSkip
-	if lk2 := baselineKey(alistCfg, cd2Cfg, localTask2); lk1 != lk2 {
+	if lk2 := baselineKey(alistCfg, localTask2); lk1 != lk2 {
 		t.Fatalf("修改 sentinel_file/skip_symlinks 不应使 local_fs 基线失效: %d != %d", lk1, lk2)
+	}
+
+	// path_replace：末尾斜杠与等价 url_prefix（留空 vs 等于 source_dir）不应使基线失效
+	pr1 := config.TaskConfig{
+		ID:         "pr",
+		SourceType: config.SourceTree115,
+		TreeFile:   "/mnt/115/tree.txt",
+		SourceDir:  "/media/电影",
+		TargetDir:  "/strm/115",
+		Mode:       config.ModePathReplace,
+		PrefixTo:   "/mnt/115/media/电影",
+	}
+	pr2 := pr1
+	pr2.URLPrefix = "/media/电影/"
+	pr2.PrefixTo = "/mnt/115/media/电影/"
+	if baselineKey(alistCfg, pr1) != baselineKey(alistCfg, pr2) {
+		t.Fatal("path_replace 等价 url_prefix/prefix_to 末尾斜杠不应使基线失效")
 	}
 }
 
@@ -529,8 +589,8 @@ func TestMultiSourceEndToEndTree115AndLocalFS(t *testing.T) {
 				TreeFile:   treeFile,
 				SourceDir:  "/media",
 				TargetDir:  filepath.Join(root, "out-tree"),
-				Mode:       config.ModeMountPath,
-				MountRoot:  "/mnt/115/media",
+				Mode:       config.ModePathReplace,
+				PrefixTo:   "/mnt/115/media",
 				OnlyNew:    true,
 			},
 			{
@@ -539,7 +599,7 @@ func TestMultiSourceEndToEndTree115AndLocalFS(t *testing.T) {
 				SourceDir:    nasDir,
 				TargetDir:    filepath.Join(root, "out-nas"),
 				Mode:         config.ModeHTTPURL,
-				HTTPPrefix:   "http://192.168.1.20:8090/movies",
+				PublicURL:    "http://192.168.1.20:8090/movies",
 				SentinelFile: filepath.Join(nasDir, ".strm-mounted"),
 				Download:     config.DownloadConfig{Enable: true, Subtitle: true, Concurrency: 1},
 			},
@@ -731,7 +791,7 @@ func TestBaselineKeyPathAndURLNormalization(t *testing.T) {
 	t1 := config.TaskConfig{ID: "t", SourceDir: "/movies/", TargetDir: "/media/out/", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com/"}
 	t2 := config.TaskConfig{ID: "t", SourceDir: "/movies", TargetDir: "/media/out", Mode: config.ModeAlistURL, PublicURL: "https://pub.example.com"}
 
-	if k1, k2 := baselineKey(a1, config.CD2Config{}, t1), baselineKey(a2, config.CD2Config{}, t2); k1 != k2 {
+	if k1, k2 := baselineKey(a1, t1), baselineKey(a2, t2); k1 != k2 {
 		t.Fatalf("等价 BaseURL/SourceDir/TargetDir/PublicURL 应产生相同指纹: %d != %d", k1, k2)
 	}
 }

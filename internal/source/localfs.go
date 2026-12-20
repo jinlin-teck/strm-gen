@@ -332,22 +332,9 @@ func (s *LocalFSSource) applyOutcomes(ctx context.Context, dirPath string, outco
 	return stack, scanFailed, nil
 }
 
-// StrmContent 按 http_url 或 local_path 模式生成 .strm 内容。
+// StrmContent 按 http_url / raw_path / path_replace 模式生成 .strm 内容。
 func (s *LocalFSSource) StrmContent(_ context.Context, item MediaItem) (string, error) {
-	switch s.task.Mode {
-	case config.ModeHTTPURL:
-		rel := strings.TrimLeft(item.RelPath, "/")
-		if s.task.EncodeEnabled() {
-			rel = EncodePathSegments(rel)
-		}
-		return strings.TrimRight(s.task.HTTPPrefix, "/") + "/" + rel, nil
-	case config.ModeLocalPath:
-		if s.task.PrefixTo != "" {
-			return strings.TrimRight(filepath.ToSlash(s.task.PrefixTo), "/") + "/" + strings.TrimLeft(item.RelPath, "/"), nil
-		}
-		return filepath.ToSlash(item.FullID), nil
-	}
-	return "", fmt.Errorf("local_fs 不支持 mode %q", s.task.Mode)
+	return FormatGenericStrmContent(s.task, item, false)
 }
 
 // OpenCompanion 通过 os.OpenInRoot 打开本地伴生文件，阻断符号链接越出 source_dir。

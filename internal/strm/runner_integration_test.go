@@ -288,13 +288,13 @@ func TestRunTree115MinVideosGuardAndNegativeSizeSkip(t *testing.T) {
 		TreeFile:           treePath,
 		SourceDir:          "/media",
 		TargetDir:          targetDir,
-		Mode:               config.ModeMountPath,
-		MountRoot:          mountDir,
+		Mode:               config.ModePathReplace,
+		PrefixTo:           mountDir,
 		SyncDelete:         true,
 		MinVideosForDelete: 2,
 		Download:           config.DownloadConfig{Enable: true, Subtitle: true, Concurrency: 1},
 	}
-	src := source.NewTree115Source(config.CD2Config{}, nil, &http.Client{}, task, logger)
+	src := source.NewTree115Source(nil, &http.Client{}, task)
 	stats, _, err := New().Run(context.Background(), src, task, nil, logger)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestRunTree115SyncDeleteRequiresCompleteExport(t *testing.T) {
 	target := t.TempDir()
 	task := config.TaskConfig{
 		SourceType: config.SourceTree115, TreeFile: treePath, SourceDir: "/media",
-		TargetDir: target, Mode: config.ModeMountPath, MountRoot: t.TempDir(), SyncDelete: true,
+		TargetDir: target, Mode: config.ModePathReplace, PrefixTo: t.TempDir(), SyncDelete: true,
 	}
 	writeTree := func(tree []byte) {
 		t.Helper()
@@ -333,7 +333,7 @@ func TestRunTree115SyncDeleteRequiresCompleteExport(t *testing.T) {
 		}
 	}
 	run := func() (*Stats, error) {
-		src := source.NewTree115Source(config.CD2Config{}, nil, nil, task, logger)
+		src := source.NewTree115Source(nil, nil, task)
 		stats, _, err := New().Run(context.Background(), src, task, nil, logger)
 		return stats, err
 	}
@@ -400,7 +400,7 @@ func TestRunLocalFSAliasPreservesOriginalSTRM(t *testing.T) {
 	skipSymlinks := false
 	task := config.TaskConfig{
 		SourceType: config.SourceLocalFS, SourceDir: root, TargetDir: t.TempDir(),
-		Mode: config.ModeLocalPath, SkipSymlinks: &skipSymlinks, SyncDelete: true,
+		Mode: config.ModeRawPath, SkipSymlinks: &skipSymlinks, SyncDelete: true,
 	}
 	run := func() (*Stats, error) {
 		src := source.NewLocalFSSource(task, logger)
@@ -444,7 +444,7 @@ func TestRunLocalFSWalkFailureBlocksSyncDelete(t *testing.T) {
 		SourceType:   config.SourceLocalFS,
 		SourceDir:    srcDir,
 		TargetDir:    targetDir,
-		Mode:         config.ModeLocalPath,
+		Mode:         config.ModeRawPath,
 		SyncDelete:   true,
 		SkipSymlinks: &noSkip,
 	}

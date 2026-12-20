@@ -10,11 +10,9 @@
   const MODE_LABEL = {
     alist_url: 'OpenList 直链',
     alist_path: 'OpenList 路径',
+    http_url: 'HTTP 链接',
+    raw_path: '原始路径',
     path_replace: '前缀替换',
-    cd2_webdav: 'CD2 WebDAV',
-    mount_path: '本地挂载路径',
-    http_url: '局域网 HTTP',
-    local_path: '本地路径',
   };
 
   const THEME_MODES = ['auto', 'light', 'dark'];
@@ -29,6 +27,8 @@
   let tasks = [];
   let editingId = null;
   let editingSourceType = 'openlist';
+  let trUrlEncodeTouched = false;
+  let fsUrlEncodeTouched = false;
   let copySrc = null;
   let currentView = 'tasks';
   let sourceFilter = 'all';
@@ -173,11 +173,6 @@
     $('alist-token').value = config.alist?.token || '';
     $('alist-ua').value = config.alist?.user_agent || '';
     $('alist-wait').value = config.alist?.wait_time ?? 0;
-
-    $('cd2-url').value = config.cd2?.webdav_url || '';
-    $('cd2-user').value = config.cd2?.username || '';
-    $('cd2-pass').value = config.cd2?.password || '';
-    $('cd2-wait').value = config.cd2?.wait_time ?? 0;
 
     $('server-listen').value = config.server?.listen || ':8080';
   }
@@ -327,10 +322,11 @@
       const extraMeta = [];
       if (srcType === 'tree_115') {
         extraMeta.push(`目录树：<code>${esc(t.tree_file)}</code>`);
-        if (t.mode === 'cd2_webdav') extraMeta.push(`WebDAV 前缀：<code>${esc(t.webdav_prefix)}</code>`);
-        if (t.mount_root) extraMeta.push(`挂载前缀：<code>${esc(t.mount_root)}</code>`);
+        if (t.mode === 'http_url' && t.public_url) extraMeta.push(`HTTP 前缀：<code>${esc(t.public_url)}</code>`);
+        if (t.mode === 'path_replace') extraMeta.push(`前缀替换：<code>${esc(t.url_prefix || t.source_dir)} → ${esc(t.prefix_to || '（去除）')}</code>`);
       } else if (srcType === 'local_fs') {
-        if (t.mode === 'http_url') extraMeta.push(`HTTP 前缀：<code>${esc(t.http_prefix)}</code>`);
+        if (t.mode === 'http_url' && t.public_url) extraMeta.push(`HTTP 前缀：<code>${esc(t.public_url)}</code>`);
+        if (t.mode === 'path_replace') extraMeta.push(`前缀替换：<code>${esc(t.url_prefix || t.source_dir)} → ${esc(t.prefix_to || '（去除）')}</code>`);
         if (t.sentinel_file) extraMeta.push(`哨兵：<code>${esc(t.sentinel_file)}</code>`);
       } else {
         if (t.mode === 'path_replace') extraMeta.push(`前缀替换：<code>${esc(t.url_prefix)} → ${esc(t.prefix_to || '（去除）')}</code>`);
@@ -404,20 +400,20 @@
       $('ol-public-wrap').classList.toggle('hidden', m !== 'alist_url');
       $('ol-replace-wrap').classList.toggle('hidden', m !== 'path_replace');
     } else if (editingSourceType === 'tree_115') {
-      const isDAV = $('t-tr-mode').value === 'cd2_webdav';
-      $('tr-webdav-prefix-wrap').classList.toggle('hidden', !isDAV);
-      $('tr-public-wrap').classList.toggle('hidden', !isDAV);
-      $('tr-webdav-flags').classList.toggle('hidden', !isDAV);
-      $('tr-mount-label').textContent = isDAV ? '本地挂载前缀（mount_root，伴生加速可选）' : '本地挂载根目录（mount_root）*';
-      $('tr-mount-hint').textContent = isDAV
-        ? 'cd2_webdav 下可选填以优先从本地挂载拷贝伴生文件；留空走限速 WebDAV 下载'
-        : '生成的 .strm 内容将直接拼接此本地挂载路径';
+      const m = $('t-tr-mode').value;
+      $('tr-public-wrap').classList.toggle('hidden', m !== 'http_url');
+      $('tr-replace-wrap').classList.toggle('hidden', m !== 'path_replace');
+      $('tr-urlencode-wrap').classList.toggle('hidden', m === 'raw_path');
     } else if (editingSourceType === 'local_fs') {
-      const isHTTP = $('t-fs-mode').value === 'http_url';
-      $('fs-http-wrap').classList.toggle('hidden', !isHTTP);
-      $('fs-urlencode-wrap').classList.toggle('hidden', !isHTTP);
-      $('fs-prefix-to-wrap').classList.toggle('hidden', isHTTP);
+      const m = $('t-fs-mode').value;
+      $('fs-public-wrap').classList.toggle('hidden', m !== 'http_url');
+      $('fs-replace-wrap').classList.toggle('hidden', m !== 'path_replace');
+      $('fs-urlencode-wrap').classList.toggle('hidden', m === 'raw_path');
     }
+  }
+
+  function isHTTPPrefix(s) {
+    return /^https?:\/\//i.test(String(s || '').trim());
   }
 
   function openTaskModal(task) {
@@ -456,25 +452,48 @@
     $('t-ol-urlencode').checked = srcType === 'openlist' ? (task?.url_encode !== false) : true;
     $('t-ol-withsign').checked = srcType === 'openlist' ? !!task?.with_sign : false;
 
+    const trMode = srcType === 'tree_115' ? (task?.mode || 'http_url') : 'http_url';
     $('t-tr-file').value = srcType === 'tree_115' ? (task?.tree_file || '') : '';
     $('t-tr-source').value = srcType === 'tree_115' ? (task?.source_dir || '') : '';
-    $('t-tr-mode').value = srcType === 'tree_115' ? (task?.mode || 'cd2_webdav') : 'cd2_webdav';
-    $('t-tr-webdav-prefix').value = srcType === 'tree_115' ? (task?.webdav_prefix || '') : '';
+    $('t-tr-mode').value = trMode;
     $('t-tr-public').value = srcType === 'tree_115' ? (task?.public_url || '') : '';
-    $('t-tr-mount-root').value = srcType === 'tree_115' ? (task?.mount_root || '') : '';
-    $('t-tr-urlencode').checked = srcType === 'tree_115' ? (task?.url_encode !== false) : true;
-    $('t-tr-embedauth').checked = srcType === 'tree_115' ? !!task?.embed_auth : false;
+    $('t-tr-prefix').value = srcType === 'tree_115' ? (task?.url_prefix || '') : '';
+    $('t-tr-prefix-to').value = srcType === 'tree_115' ? (task?.prefix_to || '') : '';
+    const trDefaultEnc = trMode === 'path_replace' ? isHTTPPrefix(task?.prefix_to) : true;
+    $('t-tr-urlencode').checked = srcType === 'tree_115'
+      ? (task?.url_encode === undefined ? trDefaultEnc : !!task.url_encode)
+      : true;
+    const httpAuth = srcType === 'tree_115' ? (task?.http_auth || {}) : {};
+    $('t-tr-auth-user').value = httpAuth.username || '';
+    $('t-tr-auth-pass').value = httpAuth.password || '';
+    $('t-tr-auth-header').value = httpAuth.header || '';
+    $('tr-http-auth-details').open = !!(httpAuth.username || httpAuth.password || httpAuth.header);
 
+    const fsMode = srcType === 'local_fs' ? (task?.mode || 'http_url') : 'http_url';
     $('t-fs-source').value = srcType === 'local_fs' ? (task?.source_dir || '') : '';
-    $('t-fs-mode').value = srcType === 'local_fs' ? (task?.mode || 'http_url') : 'http_url';
-    $('t-fs-http-prefix').value = srcType === 'local_fs' ? (task?.http_prefix || '') : '';
+    $('t-fs-mode').value = fsMode;
+    $('t-fs-public').value = srcType === 'local_fs' ? (task?.public_url || '') : '';
+    $('t-fs-prefix').value = srcType === 'local_fs' ? (task?.url_prefix || '') : '';
     $('t-fs-prefix-to').value = srcType === 'local_fs' ? (task?.prefix_to || '') : '';
+    const fsDefaultEnc = fsMode === 'path_replace' ? isHTTPPrefix(task?.prefix_to) : true;
+    $('t-fs-urlencode').checked = srcType === 'local_fs'
+      ? (task?.url_encode === undefined ? fsDefaultEnc : !!task.url_encode)
+      : true;
     $('t-fs-sentinel').value = srcType === 'local_fs' ? (task?.sentinel_file || '') : '';
-    $('t-fs-urlencode').checked = srcType === 'local_fs' ? (task?.url_encode !== false) : true;
     $('t-fs-skipsym').checked = srcType === 'local_fs' ? (task?.skip_symlinks !== false) : true;
 
+    trUrlEncodeTouched = srcType === 'tree_115' && task?.url_encode !== undefined && !!task.url_encode !== trDefaultEnc;
+    fsUrlEncodeTouched = srcType === 'local_fs' && task?.url_encode !== undefined && !!task.url_encode !== fsDefaultEnc;
     setModalSourceType(srcType);
     $('modal-mask').classList.add('show');
+  }
+
+  function readTreeHTTPAuth() {
+    const username = $('t-tr-auth-user').value.trim();
+    const password = $('t-tr-auth-pass').value;
+    const header = $('t-tr-auth-header').value.trim();
+    if (!username && !password && !header) return undefined;
+    return { username, password, header };
   }
 
   function buildTaskFromModal() {
@@ -517,17 +536,19 @@
 
     if (editingSourceType === 'tree_115') {
       const mode = $('t-tr-mode').value;
-      return {
+      const out = {
         ...base,
         tree_file: $('t-tr-file').value.trim(),
         source_dir: $('t-tr-source').value.trim(),
         mode,
-        webdav_prefix: mode === 'cd2_webdav' ? $('t-tr-webdav-prefix').value.trim() : '',
-        public_url: mode === 'cd2_webdav' ? $('t-tr-public').value.trim() : '',
-        mount_root: $('t-tr-mount-root').value.trim(),
-        url_encode: mode === 'cd2_webdav' ? $('t-tr-urlencode').checked : true,
-        embed_auth: mode === 'cd2_webdav' ? $('t-tr-embedauth').checked : false,
+        public_url: mode === 'http_url' ? $('t-tr-public').value.trim() : '',
+        url_prefix: mode === 'path_replace' ? $('t-tr-prefix').value.trim() : '',
+        prefix_to: mode === 'path_replace' ? $('t-tr-prefix-to').value.trim() : '',
+        url_encode: mode === 'raw_path' ? undefined : $('t-tr-urlencode').checked,
       };
+      const httpAuth = readTreeHTTPAuth();
+      if (httpAuth) out.http_auth = httpAuth;
+      return out;
     }
 
     const fsMode = $('t-fs-mode').value;
@@ -535,9 +556,10 @@
       ...base,
       source_dir: $('t-fs-source').value.trim(),
       mode: fsMode,
-      http_prefix: fsMode === 'http_url' ? $('t-fs-http-prefix').value.trim() : '',
-      prefix_to: fsMode === 'local_path' ? $('t-fs-prefix-to').value.trim() : '',
-      url_encode: fsMode === 'http_url' ? $('t-fs-urlencode').checked : true,
+      public_url: fsMode === 'http_url' ? $('t-fs-public').value.trim() : '',
+      url_prefix: fsMode === 'path_replace' ? $('t-fs-prefix').value.trim() : '',
+      prefix_to: fsMode === 'path_replace' ? $('t-fs-prefix-to').value.trim() : '',
+      url_encode: fsMode === 'raw_path' ? undefined : $('t-fs-urlencode').checked,
       sentinel_file: $('t-fs-sentinel').value.trim(),
       skip_symlinks: $('t-fs-skipsym').checked,
     };
@@ -749,27 +771,6 @@
     }
   };
 
-  $('btn-test-cd2').onclick = async () => {
-    const el = $('cd2-test-result');
-    el.classList.remove('hidden');
-    el.className = 'inline-result';
-    el.textContent = '正在探测 CD2 WebDAV…';
-    try {
-      const res = await api('/api/sources/test', {
-        method: 'POST',
-        body: JSON.stringify({
-          source_type: 'cd2',
-          webdav_url: $('cd2-url').value.trim(),
-          username: $('cd2-user').value.trim(),
-          password: $('cd2-pass').value,
-        }),
-      });
-      showInlineResult(el, true, res.message);
-    } catch (e) {
-      showInlineResult(el, false, e.message);
-    }
-  };
-
   $('btn-save-global').onclick = async () => {
     try {
       await updateConfig(next => {
@@ -779,12 +780,6 @@
           token: $('alist-token').value.trim(),
           user_agent: $('alist-ua').value.trim(),
           wait_time: parseInt($('alist-wait').value, 10) || 0,
-        };
-        next.cd2 = {
-          webdav_url: $('cd2-url').value.trim(),
-          username: $('cd2-user').value.trim(),
-          password: $('cd2-pass').value,
-          wait_time: parseInt($('cd2-wait').value, 10) || 0,
         };
       });
       toast('全局配置已保存并热加载');
@@ -873,8 +868,32 @@
     setModalSourceType(tab.dataset.source);
   };
   $('t-ol-mode').onchange = syncModeFields;
-  $('t-tr-mode').onchange = syncModeFields;
-  $('t-fs-mode').onchange = syncModeFields;
+  $('t-tr-urlencode').onchange = () => { trUrlEncodeTouched = true; };
+  $('t-fs-urlencode').onchange = () => { fsUrlEncodeTouched = true; };
+  $('t-tr-mode').onchange = () => {
+    trUrlEncodeTouched = false;
+    const m = $('t-tr-mode').value;
+    if (m === 'http_url') $('t-tr-urlencode').checked = true;
+    if (m === 'path_replace') $('t-tr-urlencode').checked = isHTTPPrefix($('t-tr-prefix-to').value);
+    syncModeFields();
+  };
+  $('t-tr-prefix-to').oninput = () => {
+    if ($('t-tr-mode').value === 'path_replace' && !trUrlEncodeTouched) {
+      $('t-tr-urlencode').checked = isHTTPPrefix($('t-tr-prefix-to').value);
+    }
+  };
+  $('t-fs-mode').onchange = () => {
+    fsUrlEncodeTouched = false;
+    const m = $('t-fs-mode').value;
+    if (m === 'http_url') $('t-fs-urlencode').checked = true;
+    if (m === 'path_replace') $('t-fs-urlencode').checked = isHTTPPrefix($('t-fs-prefix-to').value);
+    syncModeFields();
+  };
+  $('t-fs-prefix-to').oninput = () => {
+    if ($('t-fs-mode').value === 'path_replace' && !fsUrlEncodeTouched) {
+      $('t-fs-urlencode').checked = isHTTPPrefix($('t-fs-prefix-to').value);
+    }
+  };
 
   document.querySelectorAll('.cron-chips .chip').forEach(btn => {
     btn.onclick = () => { $('t-cron').value = btn.dataset.cron || ''; };
@@ -895,15 +914,16 @@
       if (editingSourceType === 'openlist') {
         body = { ...body, source_dir: $('t-ol-source').value.trim() };
       } else if (editingSourceType === 'tree_115') {
+        const mode = $('t-tr-mode').value;
         body = {
           ...body,
-          mode: $('t-tr-mode').value,
+          mode,
           tree_file: $('t-tr-file').value.trim(),
           source_dir: $('t-tr-source').value.trim(),
-          mount_root: $('t-tr-mount-root').value.trim(),
-          webdav_prefix: $('t-tr-webdav-prefix').value.trim(),
-          public_url: $('t-tr-public').value.trim(),
+          public_url: mode === 'http_url' ? $('t-tr-public').value.trim() : '',
         };
+        const httpAuth = readTreeHTTPAuth();
+        if (httpAuth) body.http_auth = httpAuth;
       } else {
         body = {
           ...body,

@@ -21,7 +21,7 @@ func TestLocalFSHealthCheckGuards(t *testing.T) {
 	srcEmpty := NewLocalFSSource(config.TaskConfig{
 		SourceType: config.SourceLocalFS,
 		SourceDir:  emptyDir,
-		Mode:       config.ModeLocalPath,
+		Mode:       config.ModeRawPath,
 	}, logger)
 	if err := srcEmpty.HealthCheck(context.Background()); err == nil {
 		t.Fatal("空源目录且无哨兵时 HealthCheck 应失败")
@@ -35,7 +35,7 @@ func TestLocalFSHealthCheckGuards(t *testing.T) {
 		SourceType:   config.SourceLocalFS,
 		SourceDir:    nonEmpty,
 		SentinelFile: sentinel,
-		Mode:         config.ModeLocalPath,
+		Mode:         config.ModeRawPath,
 	}, logger)
 	if err := srcSentinel.HealthCheck(context.Background()); err == nil {
 		t.Fatal("缺少哨兵文件时 HealthCheck 应失败")
@@ -71,7 +71,7 @@ func TestLocalFSWalkSkipsRecycleAndLoopSymlinks(t *testing.T) {
 		SourceType:   config.SourceLocalFS,
 		SourceDir:    root,
 		Mode:         config.ModeHTTPURL,
-		HTTPPrefix:   "http://192.168.1.20:8090/movies/",
+		PublicURL:    "http://192.168.1.20:8090/movies/",
 		URLEncode:    &yes,
 		SkipSymlinks: &noSkip,
 	}, logger)
@@ -88,7 +88,11 @@ func TestLocalFSWalkSkipsRecycleAndLoopSymlinks(t *testing.T) {
 		t.Fatalf("期望仅扫描到 2 个合法文件，实际 %+v", items)
 	}
 
-	strmStr, err := src.StrmContent(context.Background(), MediaItem{RelPath: "电影 2024/A #1?.mkv"})
+	sample := MediaItem{
+		RelPath: "电影 2024/A #1?.mkv",
+		FullID:  filepath.Join(sub, "A #1?.mkv"),
+	}
+	strmStr, err := src.StrmContent(context.Background(), sample)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,19 +101,38 @@ func TestLocalFSWalkSkipsRecycleAndLoopSymlinks(t *testing.T) {
 		t.Fatalf("http_url 输出 = %q, want %q", strmStr, wantURL)
 	}
 
-	// local_path 支持 prefix_to 重映射且不做编码
-	srcLocal := NewLocalFSSource(config.TaskConfig{
+	// raw_path 原样输出本地路径
+	srcRaw := NewLocalFSSource(config.TaskConfig{
 		SourceType: config.SourceLocalFS,
 		SourceDir:  root,
-		Mode:       config.ModeLocalPath,
+		Mode:       config.ModeRawPath,
+	}, logger)
+	rawStr, err := srcRaw.StrmContent(context.Background(), sample)
+	if err != nil || rawStr != filepath.ToSlash(sample.FullID) {
+		t.Fatalf("raw_path 输出异常: %q err=%v", rawStr, err)
+	}
+
+	// path_replace 支持默认按 source_dir 替换为本地路径（默认不编码）或 HTTP 链接（默认编码）
+	srcReplaceLocal := NewLocalFSSource(config.TaskConfig{
+		SourceType: config.SourceLocalFS,
+		SourceDir:  root,
+		Mode:       config.ModePathReplace,
 		PrefixTo:   "/container/movies",
 	}, logger)
-	localStr, err := srcLocal.StrmContent(context.Background(), MediaItem{
-		RelPath: "电影 2024/A #1?.mkv",
-		FullID:  filepath.Join(sub, "A #1?.mkv"),
-	})
+	localStr, err := srcReplaceLocal.StrmContent(context.Background(), sample)
 	if err != nil || localStr != "/container/movies/电影 2024/A #1?.mkv" {
-		t.Fatalf("local_path 输出异常: %q err=%v", localStr, err)
+		t.Fatalf("path_replace 本地输出异常: %q err=%v", localStr, err)
+	}
+
+	srcReplaceHTTP := NewLocalFSSource(config.TaskConfig{
+		SourceType: config.SourceLocalFS,
+		SourceDir:  root,
+		Mode:       config.ModePathReplace,
+		PrefixTo:   "http://192.168.1.20:8090/movies",
+	}, logger)
+	httpStr, err := srcReplaceHTTP.StrmContent(context.Background(), sample)
+	if err != nil || httpStr != wantURL {
+		t.Fatalf("path_replace HTTP 输出异常: %q err=%v", httpStr, err)
 	}
 }
 
@@ -130,7 +153,7 @@ func TestLocalFSOpenCompanionBlocksSymlinkEscapeAndCountsWalkError(t *testing.T)
 	src := NewLocalFSSource(config.TaskConfig{
 		SourceType:   config.SourceLocalFS,
 		SourceDir:    root,
-		Mode:         config.ModeLocalPath,
+		Mode:         config.ModeRawPath,
 		SkipSymlinks: &noSkip,
 	}, logger)
 	if _, _, err := src.OpenCompanion(context.Background(), MediaItem{
@@ -196,7 +219,7 @@ func TestLocalFSInspectEntriesConcurrentMatchesSequential(t *testing.T) {
 	src := NewLocalFSSource(config.TaskConfig{
 		SourceType: config.SourceLocalFS,
 		SourceDir:  root,
-		Mode:       config.ModeLocalPath,
+		Mode:       config.ModeRawPath,
 	}, logger)
 
 	seq, err := src.inspectEntries(context.Background(), dir, ents, false, false)
@@ -238,7 +261,7 @@ func TestLocalFSApplyOutcomesCountsAndStaleAbort(t *testing.T) {
 	src := NewLocalFSSource(config.TaskConfig{
 		SourceType: config.SourceLocalFS,
 		SourceDir:  t.TempDir(),
-		Mode:       config.ModeLocalPath,
+		Mode:       config.ModeRawPath,
 	}, logger)
 	ctx := context.Background()
 

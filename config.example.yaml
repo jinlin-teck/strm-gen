@@ -7,26 +7,17 @@ server:
   #   session_hours: 168   # 「记住登录」Cookie 有效期（小时），默认 168（7 天）
   #   api_key: ""          # 可选 Bearer API Key，供脚本调用 /api/*
 
-# 全局连接配置（按需填写：仅存在对应启用任务的 source_type 时才要求必填）
+# 全局 OpenList 连接配置（按需填写：仅存在启用中的 openlist 任务或 openlist:// 目录树任务时要求必填）
 alist:
   base_url: "https://alist.example.com"
   token: "openlist-your-token"
   wait_time: 200           # API 请求最小间隔（毫秒），0 表示不限速
   user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-cd2:
-  # CloudDrive2 WebDAV 服务基址（数据源 B 使用 cd2_webdav 模式时必填）
-  webdav_url: "http://192.168.1.10:19798/dav"
-  # 建议创建专用只读账号；若留空则不带认证头（需 CD2 或反代侧放行内网）
-  username: ""
-  password: ""
-  # 伴生文件通过 WebDAV 下载时的最小请求间隔（毫秒），防止高并发触发 115 风控
-  wait_time: 150
-
 tasks:
   # =========================================================================
   # 示例 1：数据源 A（openlist）—— 保持与 openlist-strm 完全一致
-  # 适合：115 日常追更小目录、需要 302 直链或 OpenList 路径的场景
+  # 适合：115 日常追更小目录、需要 302 签名直链或 OpenList 路径的场景
   # =========================================================================
   - id: "115-daily-tv"
     name: "115 追更剧集（OpenList 增量）"
@@ -49,30 +40,32 @@ tasks:
       concurrency: 3
 
   # =========================================================================
-  # 示例 2：数据源 B（tree_115 + cd2_webdav HTTP 模式）—— 核心推荐
-  # 适合：115 超大冷库，零列目录风控；生成 WebDAV HTTP 链接，摆脱 CD2 重启导致
-  #       Emby 容器挂载句柄失效问题（配合本地 nginx 反代注头可隐藏 URL 密码）
+  # 示例 2：数据源 B（tree_115 + http_url 输出）
+  # 适合：115 超大冷库，扫描阶段零列目录风控；
+  # tree_file 支持 Linux 本地路径（含通配符）、HTTP(S) 直链、或 openlist:/// 路径
   # =========================================================================
-  - id: "115-archive-webdav"
-    name: "115 冷库（目录树 -> CD2 WebDAV HTTP）"
+  - id: "115-archive-http"
+    name: "115 冷库（OpenList 目录树 -> HTTP 链接）"
     enabled: true
     source_type: "tree_115"
-    cron: ""                         # 推荐手动触发（每次手工在 115 导出目录树后点运行）
-    # 支持精确路径或 glob（自动匹配最新修改时间的目录树文件）
-    tree_file: "/mnt/115/media/根目录*_目录树.txt"
+    cron: ""                         # 推荐手动触发（每次导出目录树后点运行）
+    # 目录树位置支持三种写法：
+    #   1) 本地路径或 glob：/mnt/115/media/根目录*_目录树.txt（支持 rclone/CD2/本地/NFS）
+    #   2) HTTP(S) 直链：http://192.168.1.10:8090/tree.txt（内网免鉴权可直接填；若为 OpenList /d/ 需关闭该路径下载签名）
+    #   3) OpenList 路径：openlist:///115/目录树/根目录*_目录树.txt（复用全局 alist 连接，支持通配符挑最新并自动带签名下载）
+    tree_file: "openlist:///115/目录树/根目录*_目录树.txt"
+    # 可选：访问需要鉴权的 HTTP(S) 目录树或伴生文件时配置（内网免鉴权可全部省略）
+    # http_auth:
+    #   username: ""
+    #   password: ""
+    #   header: ""                   # 例如 "Bearer your-token"（优先于 username/password）
     # 目录树内部要截取的根前缀（与导出时的根目录层级对齐）
     source_dir: "/media/电影"
     target_dir: "/opt/appdata/emby/strm/115电影"
-    mode: "cd2_webdav"               # mount_path | cd2_webdav
-    # 目录树相对路径拼到 WebDAV 时的远端根目录前缀（对应 CD2 中 /media/电影 的路径）
-    webdav_prefix: "/115/media/电影"
-    # 可选：覆盖全局 cd2.webdav_url（例如改写为内网 Nginx 反代无密地址 http://192.168.1.10:19799/dav）
-    public_url: ""
-    # true=写入 URL 时带 user:pass@（如果 username 非空）；false=不带凭证（走反代注头或免密）
-    embed_auth: false
+    mode: "http_url"                 # http_url | raw_path | path_replace
+    # 拼接相对路径的 HTTP 访问前缀（可填 OpenList 免签直链、rclone serve HTTP、CD2 WebDAV 或 Nginx 反代地址）
+    public_url: "http://192.168.1.10:19798/dav/115/media/电影"
     url_encode: true
-    # 目录树文本中对应的本地挂载前缀，用于伴生文件本地读取（若走 WebDAV 下载可留空）
-    mount_root: "/mnt/115/media/电影"
     overwrite: false
     only_new: false
     sync_delete: true
@@ -80,7 +73,6 @@ tasks:
     min_videos_for_delete: 10
     concurrency: 50
     download:
-      # 注意：伴生文件下载会触发 CD2 向 115 读取文件，存量库建议低并发或按需开启
       enable: true
       subtitle: true
       image: false
@@ -88,8 +80,8 @@ tasks:
       concurrency: 2
 
   # =========================================================================
-  # 示例 3：数据源 B（tree_115 + mount_path 本地挂载模式）
-  # 适合：Emby 容器直挂 /mnt/115（宿主机挂载需加 :rslave）
+  # 示例 3：数据源 B（tree_115 + path_replace 本地挂载路径输出）
+  # 适合：通过 rclone/CD2 等挂载到 /mnt/115，Emby 直接读取本地挂载路径
   # =========================================================================
   - id: "115-archive-mount"
     name: "115 纪录片（目录树 -> /mnt 路径）"
@@ -98,8 +90,10 @@ tasks:
     tree_file: "/mnt/115/media/根目录*_目录树.txt"
     source_dir: "/media/纪录片"
     target_dir: "/opt/appdata/emby/strm/115纪录片"
-    mode: "mount_path"
-    mount_root: "/mnt/115/media/纪录片"
+    mode: "path_replace"             # 将树内路径前缀（留空 url_prefix 默认替换 source_dir）替换为 prefix_to
+    url_prefix: ""
+    prefix_to: "/mnt/115/media/纪录片"
+    url_encode: false
     overwrite: false
     sync_delete: true
     concurrency: 50
@@ -115,9 +109,9 @@ tasks:
     cron: "0 0 4 * * 0"              # 每周日凌晨 4 点扫一次，尽量减少机械硬盘唤醒
     source_dir: "/mnt/nas/movies"    # 本地路径（宿主机 NFS/SMB 挂载点；后端自动识别挂载类型并优化扫描）
     target_dir: "/opt/appdata/emby/strm/NAS电影"
-    mode: "http_url"                 # http_url | local_path
-    # 将 source_dir 替换为 NAS 提供的局域网静态 HTTP 服务地址（Nginx/Caddy，需支持 Range）
-    http_prefix: "http://192.168.1.20:8090/movies"
+    mode: "http_url"                 # http_url | raw_path | path_replace
+    # 将 source_dir 映射为 NAS 提供的局域网静态 HTTP 服务地址（Nginx/Caddy，需支持 Range）
+    public_url: "http://192.168.1.20:8090/movies"
     url_encode: true
     # 挂载点哨兵文件：必须存在且可读，否则判定 NFS/SMB 断联，中止任务并跳过 sync_delete
     sentinel_file: "/mnt/nas/movies/.strm-mounted"

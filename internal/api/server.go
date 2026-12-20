@@ -261,18 +261,6 @@ func (s *Server) testSource(w http.ResponseWriter, r *http.Request) {
 				req.UserAgent = cfg.Alist.UserAgent
 			}
 		}
-		normReqDAV := config.NormalizeBaseURL(req.WebDAVURL)
-		if req.WebDAVURL == "" || source.SameOriginURL(normReqDAV, cfg.CD2.WebDAVURL) {
-			if req.WebDAVURL == "" {
-				req.WebDAVURL = cfg.CD2.WebDAVURL
-			}
-			if req.Username == "" {
-				req.Username = cfg.CD2.Username
-			}
-			if req.Password == "" {
-				req.Password = cfg.CD2.Password
-			}
-		}
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)

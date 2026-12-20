@@ -210,10 +210,11 @@ func sanitizeClientErr(err error) error {
 
 // FsItem 是 /api/fs/list 返回的单个对象。
 type FsItem struct {
-	Name  string `json:"name"`
-	Size  int64  `json:"size"`
-	IsDir bool   `json:"is_dir"`
-	Sign  string `json:"sign"`
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	IsDir    bool   `json:"is_dir"`
+	Sign     string `json:"sign"`
+	Modified string `json:"modified,omitempty"`
 }
 
 type fsListReq struct {
